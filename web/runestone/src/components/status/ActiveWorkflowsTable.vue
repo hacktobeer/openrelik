@@ -106,7 +106,7 @@ const emit = defineEmits<{ retry: [] }>()
             <td class="tabular px-3 py-2 text-right text-ink-secondary">
               {{ formatDuration(wf.elapsed_seconds) }}
             </td>
-            <td class="tabular px-3.5 py-2 text-right font-mono text-[0.75rem] text-ink-muted">
+            <td class="tabular px-3.5 py-2 text-right text-[0.75rem] text-ink-muted">
               {{ stamp(wf.updated_at) }}
             </td>
           </tr>

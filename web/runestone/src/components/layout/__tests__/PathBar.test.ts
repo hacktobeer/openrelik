@@ -472,7 +472,7 @@ describe('PathBar', () => {
 
     const folderInput = host.get('input[data-prompt]')
     expect(document.activeElement).not.toBe(folderInput.element)
-    expect(host.text()).toContain('cd, or type to find…')
+    expect(folderInput.attributes('placeholder')).toBe('cd, or type to find…')
 
     // Opening a file from the prompt does NOT carry focus onto the file page.
     await folderInput.trigger('focus')

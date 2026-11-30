@@ -183,7 +183,6 @@ onUnmounted(() => window.removeEventListener('keydown', onKeyDown))
               autocomplete="current-password"
               required
               class="field h-10 w-full pr-9 pl-9 placeholder:text-ink-muted"
-              :class="{ 'font-mono': password }"
               :disabled="isSubmitting"
             />
             <button

@@ -76,10 +76,11 @@ limitations under the License.
   --shadow-*: initial;
   --text-*: initial;
 
-  /* Typography — two faces from one family. The interface and prose are set in
-     Plex Sans; `font-mono` marks data: what an operator copies, compares
-     character by character or lines up (file contents, names, hashes, paths,
-     IDs). `code`, `pre` and `kbd` are mono already. */
+  /* Typography — two faces from one family. The interface, listings, metadata,
+     and prose are set in Plex Sans (with `.tabular` for aligned numbers and
+     timestamps); `font-mono` is reserved for raw evidence and code: file
+     contents, cryptographic hashes, byte inspector readings, and preformatted
+     blocks (`<pre>` and Markdown `<code>`). */
   --font-sans: 'IBM Plex Sans', ui-sans-serif, system-ui, sans-serif;
   --font-mono: 'IBM Plex Mono', ui-monospace, monospace;
 

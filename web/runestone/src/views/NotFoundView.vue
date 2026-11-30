@@ -50,7 +50,7 @@ async function retryCaseLookup() {
     <!-- toolbar -->
     <div class="flex h-10 shrink-0 items-center gap-2 border-b border-border pr-2 pl-3">
       <BrandLink />
-      <span class="font-mono text-ink-muted" aria-hidden="true">/</span>
+      <span class="text-ink-muted" aria-hidden="true">/</span>
       <span class="text-danger">
         {{ route.name === 'case' && caseLookupError ? 'Case lookup failed' : '404: Not found' }}
       </span>
@@ -78,7 +78,7 @@ async function retryCaseLookup() {
         </div>
         <p v-if="route.name === 'case' && caseLookupError" class="text-body text-ink-muted">
           Could not look up case
-          <code class="rounded-(--radius-check) bg-sunken px-1.5 py-0.5 font-mono text-brand">{{
+          <code class="rounded-(--radius-check) bg-sunken px-1.5 py-0.5 font-sans text-brand">{{
             route.params.ref
           }}</code
           >:
@@ -87,14 +87,14 @@ async function retryCaseLookup() {
         <!-- The server answers the same for no such case and a case you cannot see. -->
         <p v-else-if="route.name === 'case'" class="text-body text-ink-muted">
           No folder for case
-          <code class="rounded-(--radius-check) bg-sunken px-1.5 py-0.5 font-mono text-brand">{{
+          <code class="rounded-(--radius-check) bg-sunken px-1.5 py-0.5 font-sans text-brand">{{
             route.params.ref
           }}</code>
           that you have access to.
         </p>
         <p v-else class="text-body text-ink-muted">
           The requested path
-          <code class="rounded-(--radius-check) bg-sunken px-1.5 py-0.5 font-mono text-brand">{{
+          <code class="rounded-(--radius-check) bg-sunken px-1.5 py-0.5 font-sans text-brand">{{
             route.fullPath
           }}</code>
           does not exist.

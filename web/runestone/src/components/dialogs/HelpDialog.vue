@@ -222,7 +222,7 @@ const GROUPS: { title: string; note?: string; shortcuts: Shortcut[] }[] = [
               <kbd
                 v-for="key in shortcut.keys"
                 :key="key"
-                class="rounded-(--radius-check) border border-border-strong bg-sunken px-1 text-badge leading-4 whitespace-nowrap text-ink"
+                class="rounded-(--radius-check) border border-border-strong bg-sunken px-1 font-sans text-badge leading-4 whitespace-nowrap text-ink"
                 >{{ key }}</kbd
               >
             </dt>

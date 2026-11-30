@@ -628,7 +628,7 @@ const COLUMN_OFFSETS = Array.from({ length: ROW }, (_, i) => i)
             autocomplete="off"
             placeholder="Go to offset"
             aria-label="Go to an offset, or a range as 0x1f0-0x2a0"
-            class="field tabular h-6 w-36 font-mono text-dense"
+            class="field tabular h-6 w-36 text-dense"
             :class="{ 'border-danger': gotoError }"
             v-tooltip="
               gotoError

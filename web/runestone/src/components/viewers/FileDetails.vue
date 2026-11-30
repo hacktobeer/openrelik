@@ -78,7 +78,7 @@ const created = computed(() => props.file.created ?? props.file.modified)
       <p :class="magic ? 'text-ink' : 'text-ink-muted'">
         {{ magic || 'Unknown content' }}
       </p>
-      <p class="tabular mt-0.5 font-mono">
+      <p class="tabular mt-0.5">
         <span class="text-ink-secondary">{{ formatSize(bytes) }}</span>
         <span class="ml-2 text-ink-muted">{{ bytes.toLocaleString('en-US') }} B</span>
       </p>
@@ -87,7 +87,7 @@ const created = computed(() => props.file.created ?? props.file.modified)
     <dl class="flex flex-col gap-1">
       <div v-for="row in typeRows" :key="row.label" :class="ROW">
         <dt class="micro-label">{{ row.label }}</dt>
-        <dd class="min-w-0 font-mono break-all text-ink">{{ row.value }}</dd>
+        <dd class="min-w-0 break-all text-ink">{{ row.value }}</dd>
       </div>
     </dl>
 
@@ -95,7 +95,7 @@ const created = computed(() => props.file.created ?? props.file.modified)
       <div v-for="row in hashRows" :key="row.label" :class="ROW">
         <dt class="micro-label">{{ row.label }}</dt>
         <dd class="min-w-0">
-          <CopyValue :value="row.value" />
+          <CopyValue :value="row.value" mono />
         </dd>
       </div>
     </dl>
@@ -105,13 +105,13 @@ const created = computed(() => props.file.created ?? props.file.modified)
     <dl class="flex flex-col gap-1">
       <div :class="ROW">
         <dt class="micro-label">Created</dt>
-        <dd class="tabular min-w-0 font-mono text-ink">
+        <dd class="tabular min-w-0 text-ink">
           {{ stamp(created) }} <span class="text-ink-muted">UTC</span>
         </dd>
       </div>
       <div :class="ROW">
         <dt class="micro-label">Modified</dt>
-        <dd class="tabular min-w-0 font-mono text-ink">
+        <dd class="tabular min-w-0 text-ink">
           {{ stamp(file.modified) }} <span class="text-ink-muted">UTC</span>
         </dd>
       </div>

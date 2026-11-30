@@ -81,7 +81,7 @@ function loadTone(busy: number, total: number): string {
           <tr v-for="worker in workers" :key="worker.hostname" class="hover:bg-sunken/60">
             <td class="px-3.5 py-2">
               <div class="flex items-baseline gap-2">
-                <code class="text-ink">{{ worker.hostname }}</code>
+                <code class="font-sans text-ink">{{ worker.hostname }}</code>
                 <span v-if="worker.is_internal" class="text-[0.75rem] text-ink-muted"
                   >internal</span
                 >
@@ -97,7 +97,7 @@ function loadTone(busy: number, total: number): string {
                 <span
                   v-for="q in worker.queues"
                   :key="q"
-                  class="font-mono text-[0.75rem] text-ink-secondary"
+                  class="text-[0.75rem] text-ink-secondary"
                   v-tooltip="q"
                 >
                   {{ workerShortName(q) }}

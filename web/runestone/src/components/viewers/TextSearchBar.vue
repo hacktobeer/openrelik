@@ -77,7 +77,7 @@ function onKey(event: KeyboardEvent) {
         autocomplete="off"
         placeholder="Find"
         aria-label="Find in the file"
-        class="field h-6 w-52 pr-14 font-mono text-dense"
+        class="field h-6 w-52 pr-14 text-dense"
         :class="{ 'border-danger': error }"
         v-tooltip="error ?? 'Find in the lines read'"
         @keydown="onKey"

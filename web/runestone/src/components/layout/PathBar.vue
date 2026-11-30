@@ -266,7 +266,7 @@ function onBarClick(event: MouseEvent) {
 <template>
   <div
     ref="bar"
-    class="relative flex h-7 min-w-0 flex-1 cursor-text items-center pr-1 font-mono"
+    class="relative flex h-7 min-w-0 flex-1 cursor-text items-center pr-1"
     @click="onBarClick"
   >
     <!-- the path: links, and a menu behind every slash -->
@@ -402,22 +402,12 @@ function onBarClick(event: MouseEvent) {
         aria-controls="prompt-results"
         :aria-expanded="dropdown"
         :aria-activedescendant="dropdown && results.length ? `prompt-${index}` : undefined"
-        class="peer h-full w-full min-w-0 bg-transparent text-ink caret-ink outline-none [caret-shape:block] placeholder:text-transparent"
+        class="h-full w-full min-w-0 bg-transparent text-ink caret-ink outline-none placeholder:text-ink-muted"
         placeholder="cd, or type to find…"
         @focus="focused = true"
         @blur="focused = false"
         @keydown="onInputKey"
       />
-      <span
-        v-if="!focused"
-        aria-hidden="true"
-        class="pointer-events-none absolute top-1/2 left-0 hidden h-[1.15em] w-[1ch] -translate-y-1/2 border border-ink-muted/40 select-none peer-placeholder-shown:block"
-      />
-      <span
-        aria-hidden="true"
-        class="pointer-events-none absolute top-1/2 right-0 left-[1.5ch] hidden -translate-y-1/2 truncate text-ink-muted select-none peer-placeholder-shown:block"
-        >cd, or type to find…</span
-      >
     </div>
 
     <!-- what the prompt would print -->

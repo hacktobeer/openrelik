@@ -181,7 +181,7 @@ onUnmounted(() => {
       <div class="ml-auto flex shrink-0 items-center gap-2">
         <span
           v-if="updatedAt"
-          class="tabular hidden font-mono text-[0.6875rem] text-ink-muted sm:inline"
+          class="tabular hidden text-[0.6875rem] text-ink-muted sm:inline"
           v-tooltip="'Last Celery status snapshot (UTC)'"
         >
           {{ updatedAt }} UTC

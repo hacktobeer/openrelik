@@ -73,15 +73,10 @@ function onInputKey(event: KeyboardEvent) {
           aria-controls="prompt-results"
           :aria-expanded="results.length > 0"
           :aria-activedescendant="results.length ? `prompt-${index}` : undefined"
-          class="peer w-full min-w-0 bg-transparent font-mono text-ink caret-ink outline-none [caret-shape:block] placeholder:text-transparent"
+          class="w-full min-w-0 bg-transparent text-ink caret-ink outline-none placeholder:text-ink-muted"
           placeholder="cd, or type to find…"
           @keydown="onInputKey"
         />
-        <span
-          aria-hidden="true"
-          class="pointer-events-none absolute top-1/2 right-0 left-[1.5ch] hidden -translate-y-1/2 truncate font-mono text-ink-muted select-none peer-placeholder-shown:block"
-          >cd, or type to find…</span
-        >
       </div>
     </label>
     <PromptResults

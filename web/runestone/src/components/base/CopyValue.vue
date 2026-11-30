@@ -19,12 +19,16 @@ import { Check, Copy } from '@/components/icons'
 /**
  * A value that copies itself on click, with a copy mark that shows on hover
  * and focus (a check once copied), so what can be copied says so. The mark
- * takes its place but no attention until then. The value is set in mono: what
- * is copied is data.
+ * takes its place but no attention until then. Pass `mono` for hashes or
+ * raw evidence strings that need fixed-width alignment.
  */
-defineProps<{
-  value: string
-}>()
+withDefaults(
+  defineProps<{
+    value: string
+    mono?: boolean
+  }>(),
+  { mono: false },
+)
 </script>
 
 <template>
@@ -32,7 +36,7 @@ defineProps<{
     v-copy-to-clipboard="value"
     class="group/copy inline-flex max-w-full cursor-pointer items-baseline gap-2 text-ink transition-colors hover:text-brand data-[copied=true]:text-success"
   >
-    <span class="tabular min-w-0 font-mono break-all">{{ value }}</span>
+    <span class="tabular min-w-0 break-all" :class="{ 'font-mono': mono }">{{ value }}</span>
     <Copy
       :size="11"
       :stroke-width="1.5"

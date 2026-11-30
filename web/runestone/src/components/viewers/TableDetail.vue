@@ -80,7 +80,7 @@ const fields = computed(() =>
     <dl class="divide-y divide-border px-3">
       <div v-for="(field, index) in fields" :key="index" class="py-2">
         <dt class="micro-label truncate" v-overflow-tooltip>{{ field.name }}</dt>
-        <dd class="mt-0.5 font-mono">
+        <dd class="mt-0.5">
           <span v-if="field.text === ''" class="text-ink-muted">–</span>
           <pre
             v-else-if="field.nested"

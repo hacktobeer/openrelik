@@ -100,7 +100,7 @@ function loadTone(busy: number, total: number): string {
                     />
                     <span class="font-medium text-ink">{{ workerShortName(queue.name) }}</span>
                   </button>
-                  <code class="text-[0.75rem] text-ink-muted">{{ queue.name }}</code>
+                  <code class="font-sans text-[0.75rem] text-ink-muted">{{ queue.name }}</code>
                   <span
                     v-if="queue.workers_online === 0"
                     class="text-[0.75rem] font-medium text-danger"
@@ -156,7 +156,9 @@ function loadTone(busy: number, total: number): string {
                 <td class="py-1.5 pr-3.5 pl-9">
                   <div class="flex items-baseline gap-2">
                     <span class="text-ink">{{ task.display_name }}</span>
-                    <code class="text-[0.75rem] text-ink-muted">{{ task.task_name }}</code>
+                    <code class="font-sans text-[0.75rem] text-ink-muted">{{
+                      task.task_name
+                    }}</code>
                   </div>
                 </td>
                 <td class="px-3 py-1.5 text-right text-ink-muted">—</td>

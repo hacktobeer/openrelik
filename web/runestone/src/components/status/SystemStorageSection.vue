@@ -141,7 +141,7 @@ function barTone(percent: number | null): string {
                   </span>
                 </div>
               </td>
-              <td class="px-3 py-2 font-mono text-[0.75rem] text-ink-secondary">
+              <td class="px-3 py-2 text-[0.75rem] text-ink-secondary">
                 {{ provider.mode }}
               </td>
               <td class="tabular px-3 py-2 text-right text-ink-secondary">

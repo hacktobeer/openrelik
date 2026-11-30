@@ -38,17 +38,20 @@ describe('CopyValue', () => {
     vi.useRealTimers()
   })
 
-  it('renders the value in monospace with copy and check icons', () => {
+  it('renders in sans by default and in monospace when mono is set', async () => {
     const wrapper = mount(CopyValue, {
       props: { value: 'sha256:deadbeef' },
       global: { plugins: [directives] },
     })
 
     expect(wrapper.text()).toBe('sha256:deadbeef')
-    expect(wrapper.find('.font-mono').text()).toBe('sha256:deadbeef')
+    expect(wrapper.find('.font-mono').exists()).toBe(false)
     expect(wrapper.findAll('svg')).toHaveLength(2)
     expect(wrapper.attributes('role')).toBe('button')
     expect(wrapper.attributes('tabindex')).toBe('0')
+
+    await wrapper.setProps({ mono: true })
+    expect(wrapper.find('.font-mono').text()).toBe('sha256:deadbeef')
 
     wrapper.unmount()
   })

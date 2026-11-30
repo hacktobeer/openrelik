@@ -427,7 +427,7 @@ function onPanelClick(event: MouseEvent) {
       class="mx-2.5 mt-2.5 flex flex-col gap-2 rounded-(--radius-card) border border-warning-icon/40 bg-warning-tint/35 p-3"
     >
       <div class="flex items-center justify-between gap-2">
-        <span class="tabular font-mono text-badge text-annotation" v-tooltip="draftLabel">
+        <span class="tabular text-badge text-annotation" v-tooltip="draftLabel">
           {{ draftChip }}
         </span>
         <button
@@ -541,7 +541,7 @@ function onPanelClick(event: MouseEvent) {
 
             <button
               type="button"
-              class="tabular shrink-0 cursor-pointer font-mono text-badge hover:text-annotation"
+              class="tabular shrink-0 cursor-pointer text-badge hover:text-annotation"
               :class="activeId === annotation.id ? 'text-annotation' : 'text-ink-muted'"
               :aria-label="`Jump to ${annotationLabel(annotation)}`"
               v-tooltip="`Jump to ${annotationLabel(annotation)}`"

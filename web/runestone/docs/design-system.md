@@ -143,16 +143,17 @@ Semantic accents are **never displayed as solid, saturated blocks of color**. So
 
 ### One Family, Two Faces
 
-The console is set in IBM Plex: **Plex Sans** for the interface and prose, **Plex Mono** for data. Both are self-hosted from `public/fonts/` (never a font service) and designed as a pair, so the mix reads as one system.
+The console is set in IBM Plex: **Plex Sans** for the interface, listings, metadata, and prose; **Plex Mono** for raw evidence and code. Both are self-hosted from `public/fonts/` (never a font service) and designed as a pair, so the mix reads as one system.
 
 ```css
---font-sans: 'IBM Plex Sans', ui-sans-serif, system-ui, sans-serif; /* the page */
---font-mono: 'IBM Plex Mono', ui-monospace, monospace; /* data: `font-mono` */
+--font-sans:
+  'IBM Plex Sans', ui-sans-serif, system-ui, sans-serif; /* interface, listings, metadata, prose */
+--font-mono: 'IBM Plex Mono', ui-monospace, monospace; /* raw evidence & code: `font-mono` */
 ```
 
-_Rule: Mono if the operator might copy it, compare it character by character, or line it up._ That is file contents (the text, hex and table viewers, which are laid out in character widths and must be mono), file and folder names, paths and the path bar's prompt, hashes, IDs, offsets, case references, detail values (`KeyValueRow`), code and specs (`code`, `pre` and `kbd` are mono already), and inputs that take any of these. Everything else (headings, labels, buttons, menus, dialogs, help, status and error messages, rendered Markdown prose) is Sans.
+_Rule: Sans for the interface; Mono for raw evidence and preformatted code._ File contents (`TextViewer`, `HexViewer`, `TableViewer`), cryptographic hashes (`FileDetails`), byte-level inspector values (`HexInspector`), and preformatted/code blocks (`TableDetail` nested JSON `<pre>`, `TaskInspector` tracebacks `<pre>`, and Markdown `<code>`/`<pre>`) use `IBM Plex Mono`. Everything else — folder and file listings, breadcrumbs and prompt, status tables, dialogs, keycaps, viewer toolbars, comments, and general file metadata (size, MIME, timestamps, owner, ID) — uses `IBM Plex Sans`, paired with `.tabular` wherever numbers or timestamps need fixed-width alignment.
 
-Why the split: monospace reads more slowly as running text and takes about a fifth more width, which costs most in reports, dialogs and narrow columns. In evidence, though, telling `0`/`O` and `1`/`l`/`I` apart and comparing a hash by eye is the job, so data keeps the fixed-width face.
+Why the split: monospace takes about a fifth more horizontal width and slows scanning across long folder names, file listings, and status tables, while `.tabular` already keeps numeric columns and live counters aligned without jitter. Reserving monospace for file contents, hashes, byte readings, and code preserves character-by-character legibility and column alignment where evidence requires it.
 
 ### The 4-Step Type Scale
 
@@ -466,9 +467,9 @@ To avoid fragile horizontal column alignments in forms, stack labels vertically 
 
 Metadata inspectors display properties in structured rows:
 
-- **Inline Row**: Label on left (`.micro-label`), value on right (`font-mono text-right break-all text-ink`). Missing values render as an en-dash (`–`) in `text-ink-muted`.
-- **Stacked Row**: Used for long IDs, file paths, or crypto hashes. Applies `.tabular mt-0.5 break-all select-all`.
-- **Copyable Items**: Interactive values display clipboard feedback on click (`hover:text-brand data-[copied=true]:text-success`); `CopyValue.vue` reveals a compact `Copy` / `Check` icon on hover, focus, and copied state.
+- **Inline Row**: Label on left (`.micro-label`), value on right (`tabular font-mono text-right break-all text-ink` in `KeyValueRow` for byte-inspector readings). Missing values render as an en-dash (`–`) in `text-ink-muted`.
+- **Stacked Row**: Used for decoded byte strings or crypto hashes. Applies `.tabular mt-0.5 break-all select-all`.
+- **Copyable Items**: Interactive values display clipboard feedback on click (`hover:text-brand data-[copied=true]:text-success`); `CopyValue.vue` reveals a compact `Copy` / `Check` icon on hover, focus, and copied state (pass `mono` for hashes).
 
 ---
 
@@ -573,7 +574,7 @@ Global keyboard shortcuts must never hijack typing when a user is actively editi
 
 - Returns `true` if the event target is a text `<input>`, `<textarea>`, `<select>`, or `contenteditable` element (ignoring checkboxes and radio buttons).
 - For the navigation prompt (`[data-prompt]` in `PathBar.vue`), delegates to `!promptPassesThrough(event, target.value)` so `ArrowUp`/`ArrowDown`/`ArrowLeft`/`ArrowRight`/`Enter`/`Space`/`Home`/`End`, `?` when the prompt is empty, and `⌘⏎` pass through to table/view navigation.
-- Prompt `<input>` fields in `PathBar.vue`, `Prompt.vue`, `WorkflowDialog.vue`, and `RunDialog.vue` use `caret-ink [caret-shape:block]` for a console-style cursor.
+- Prompt `<input>` fields in `PathBar.vue`, `Prompt.vue`, `WorkflowDialog.vue`, and `RunDialog.vue` use `caret-ink` with native `placeholder:text-ink-muted`.
 
 ### Inline Renaming Pattern
 
@@ -583,7 +584,7 @@ Renaming entities in folder listings (`FolderTable.vue`) and the current folder 
    - In tables: pressing `F2` or `e`, or choosing **Rename** from the row's action menu (`ItemMenu`). There is no press-and-hold trigger.
    - In the path bar: clicking the active folder name (`F2`/`e` renames rows in `FolderTable` only).
 2. **Active State**:
-   - The row label transforms into an inline input (`h-6 w-full min-w-0 flex-1 rounded-(--radius-check) border border-brand bg-surface px-2 font-mono text-dense font-medium text-ink` in `FolderTable`; `h-6 ... px-1.5 font-medium` inside `PathBar`).
+   - The row label transforms into an inline input (`h-6 w-full min-w-0 flex-1 rounded-(--radius-check) border border-brand bg-surface px-2 text-dense font-medium text-ink` in `FolderTable`; `h-6 ... px-1.5 font-medium` inside `PathBar`).
    - The input focuses automatically; for files with an extension, it selects only the base name (`setSelectionRange(0, lastDot)`), and for folders it selects the whole name.
 3. **Commit & Cancel**:
    - Pressing `Enter` or clicking outside the input commits the new name.

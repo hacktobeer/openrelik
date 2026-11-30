@@ -195,7 +195,7 @@ function onOptionsKey(event: KeyboardEvent) {
           autocomplete="off"
           aria-label="Filter workers"
           :disabled="!!configuring"
-          class="min-w-0 flex-1 bg-transparent text-ink caret-ink outline-none [caret-shape:block] placeholder:text-ink-muted"
+          class="min-w-0 flex-1 bg-transparent text-ink caret-ink outline-none placeholder:text-ink-muted"
           placeholder="find a worker…"
           @keydown="onListKey"
         />
