@@ -16,13 +16,11 @@ limitations under the License.
 <script setup lang="ts">
 import { RouterLink } from 'vue-router'
 
-import StatusDot from '@/components/base/StatusDot.vue'
 import UserAvatar from '@/components/base/UserAvatar.vue'
 import SettingsTrigger from '@/components/layout/SettingsTrigger.vue'
 import { LogOut, Upload } from '@/components/icons'
 import { refreshAll } from '@/composables/useAutoRefresh'
 import { useConnection } from '@/composables/useConnection'
-import { useNetworkActivity } from '@/composables/useNetworkActivity'
 import { useUploadPanel } from '@/composables/useUploadPanel'
 import { useUploadQueue } from '@/composables/useUploadQueue'
 import { helpOpen } from '@/composables/useHelp'
@@ -30,15 +28,8 @@ import { openAccount } from '@/composables/useApiKeys'
 import { useAuthStore } from '@/stores/auth'
 
 const authStore = useAuthStore()
-const { state: network } = useNetworkActivity()
 const uploads = useUploadQueue()
 const uploadPanel = useUploadPanel()
-
-const NETWORK_TOOLTIP = {
-  idle: 'Nothing loading',
-  fetching: 'Talking to the server',
-  prefetch: 'Loading folders ahead of time, so opening them is instant',
-} as const
 const { status: connection } = useConnection()
 </script>
 
@@ -66,17 +57,6 @@ const { status: connection } = useConnection()
         >
           retry
         </button>
-      </span>
-      <!-- Always shown. Fixed width, so changing state moves nothing. Not a live
-           region: announcing every idle/fetching change would be noise. -->
-      <!-- The dot alone: a steady state needs no words, and hovering says
-           which one it is. -->
-      <span
-        class="flex items-center"
-        :aria-label="`Network: ${network}`"
-        v-tooltip="NETWORK_TOOLTIP[network]"
-      >
-        <StatusDot :tone="network === 'idle' ? 'success' : 'warning'" :pulse="network !== 'idle'" />
       </span>
 
       <!-- Always here, so the queue is somewhere to go back to, not a notice

@@ -65,7 +65,7 @@ async function loadFileDetails(
 ): Promise<boolean> {
   await ensure(
     detailsKey(fileId),
-    async (signal) => merge(await api.files.getFile(fileId, { signal, background: true })),
+    async (signal) => merge(await api.files.getFile(fileId, { signal })),
     // Cached details without hashes are not worth keeping: the server may have
     // them by now, so ask at once rather than wait for the retry.
     { force: options.force || !hashed(fileId), signal: options.signal },

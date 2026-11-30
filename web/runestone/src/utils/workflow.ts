@@ -28,14 +28,15 @@ export const STATUS_LABEL: Record<TaskStatus, string> = {
 }
 
 /**
- * Single semantic tone map for task statuses across Flowchart, Tree, Inspector,
- * badges, and folder rows. `running` always uses `brand` (never amber vs blue).
+ * Single semantic tone map for task statuses across Flowchart, Tree, and
+ * Inspector. `running` uses `warning` (amber) so in-progress tasks stand out
+ * from blue selection and links.
  */
-export type TaskStatusTone = 'success' | 'brand' | 'idle' | 'danger' | 'muted'
+export type TaskStatusTone = 'success' | 'warning' | 'idle' | 'danger' | 'muted'
 
 export const TASK_STATUS_TONE: Record<TaskStatus, TaskStatusTone> = {
   success: 'success',
-  running: 'brand',
+  running: 'warning',
   pending: 'idle',
   failed: 'danger',
   skipped: 'muted',

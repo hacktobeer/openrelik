@@ -143,22 +143,18 @@ describe('useStatus', () => {
 
     // Background auto-refresh respects the 5s server cluster cache and 60s storage cache.
     await loadStatus({ force: true, background: true })
-    expect(api.taskqueue.status).toHaveBeenCalledWith(
-      expect.objectContaining({ refresh: false, background: true }),
+    expect(api.taskqueue.status).toHaveBeenCalledWith(expect.objectContaining({ refresh: false }))
+    expect(api.workflows.active).toHaveBeenCalledWith(
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
     )
-    expect(api.workflows.active).toHaveBeenCalledWith(expect.objectContaining({ background: true }))
     expect(api.configs.status).not.toHaveBeenCalled()
 
     // Explicit foreground Refresh bypasses caches for both cluster status and storage.
     vi.mocked(api.taskqueue.status).mockClear()
     vi.mocked(api.workflows.active).mockClear()
     await loadStatus({ force: true, background: false })
-    expect(api.taskqueue.status).toHaveBeenCalledWith(
-      expect.objectContaining({ refresh: true, background: false }),
-    )
-    expect(api.configs.status).toHaveBeenCalledWith(
-      expect.objectContaining({ refresh: true, background: false }),
-    )
+    expect(api.taskqueue.status).toHaveBeenCalledWith(expect.objectContaining({ refresh: true }))
+    expect(api.configs.status).toHaveBeenCalledWith(expect.objectContaining({ refresh: true }))
   })
 
   it('degrades each feed independently when one endpoint fails', async () => {

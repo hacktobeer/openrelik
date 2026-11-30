@@ -25,7 +25,7 @@ limitations under the License.
 
 import { httpClient, type RequestOptions } from '@/api/client'
 
-type CallOptions = Pick<RequestOptions, 'signal' | 'background'>
+type CallOptions = Pick<RequestOptions, 'signal'>
 
 export interface MetricsQuery {
   /** A Celery exporter counter, e.g. `celery_task_succeeded_total`. */

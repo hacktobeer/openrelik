@@ -280,6 +280,7 @@ describe('FolderView', () => {
 
     const alert = wrapper.get('[role="alert"]')
     expect(alert.text()).toContain('Could not load folders: Backend overloaded')
+    expect(wrapper.find('nav[aria-label="Pages"]').exists()).toBe(false)
 
     // Retry loads page 1 of 2.
     const page1: FolderPage = {
@@ -303,6 +304,7 @@ describe('FolderView', () => {
 
     expect(wrapper.text()).toContain('Incident Alpha')
     expect(wrapper.text()).toContain('ir-2026/001')
+    expect(wrapper.find('nav[aria-label="Pages"]').exists()).toBe(true)
 
     // Blur prompt so listing shortcuts act, then PageDown -> page 2, PageUp -> page 1.
     ;(document.activeElement as HTMLElement | null)?.blur()
@@ -315,6 +317,36 @@ describe('FolderView', () => {
     await flushPromises()
     expect(router.currentRoute.value.query.page).toBeUndefined()
     expect(wrapper.text()).toContain('Incident Alpha')
+  })
+
+  it('hides pagination controls at root when all folders fit on one page', async () => {
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    useAuthStore().setUser(operatorAlice)
+    useSettingsStore().settings.explorer.pageSize = 25
+
+    vi.mocked(api.folders.getAllFolders).mockResolvedValueOnce({
+      folders: [rootFolderA],
+      page: 1,
+      page_size: 25,
+      total_count: 1,
+    })
+
+    const router = buildRouter()
+    await router.push('/')
+    await router.isReady()
+
+    wrapper = mount(
+      { template: '<router-view />' },
+      {
+        attachTo: document.body,
+        global: { plugins: [pinia, router, directives] },
+      },
+    )
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('Incident Alpha')
+    expect(wrapper.find('nav[aria-label="Pages"]').exists()).toBe(false)
   })
 
   it('renders not-found state for malformed or 404 folder IDs', async () => {

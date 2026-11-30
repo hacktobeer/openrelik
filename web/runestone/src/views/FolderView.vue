@@ -434,7 +434,7 @@ watch(
     const { signal } = listedWorkflows
     for (const row of rows.value) {
       if (row.workflowId === undefined) continue
-      ensureWorkflow(row.id, row.workflowId, { signal, background: true })
+      ensureWorkflow(row.id, row.workflowId, { signal })
         .then(() => {
           const workflow = workflowsStore.workflowOf(row.id)
           if (workflow && isActive(workflow)) followWorkflow(row.id)
@@ -876,7 +876,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKey))
 
     <!-- panes -->
     <div class="flex min-h-0 flex-1">
-      <!-- The list, with the page controls under it at the paginated top level. -->
+      <!-- The list, with page controls under it when the top level spans multiple pages. -->
       <div class="flex min-h-0 min-w-0 flex-1 flex-col">
         <FolderTable
           ref="table"
@@ -949,7 +949,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKey))
           </template>
         </FolderTable>
         <FolderPager
-          v-if="atRoot"
+          v-if="atRoot && pager.lastPage.value > 1"
           :page="pager.page.value"
           :last-page="pager.lastPage.value"
           :from="pager.from.value"

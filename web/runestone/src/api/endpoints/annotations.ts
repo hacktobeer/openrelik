@@ -25,7 +25,7 @@ import type {
   FileAnnotationReplyRecord,
 } from '@/api/types'
 
-type CallOptions = Pick<RequestOptions, 'signal' | 'background'>
+type CallOptions = Pick<RequestOptions, 'signal'>
 
 export const annotationsApi = {
   list(fileId: number, options?: CallOptions): Promise<FileAnnotationRecord[]> {

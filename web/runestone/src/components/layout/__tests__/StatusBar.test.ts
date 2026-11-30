@@ -24,21 +24,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import StatusBar from '@/components/layout/StatusBar.vue'
 import { useAutoRefresh } from '@/composables/useAutoRefresh'
 import type { ConnectionStatus } from '@/composables/useConnection'
-import type { NetworkState } from '@/composables/useNetworkActivity'
 import { directives } from '@/directives'
 import { useAuthStore } from '@/stores/auth'
 import { useModalStore } from '@/stores/modals'
 
 const connectionStatus = ref<ConnectionStatus>('online')
-const networkState = ref<NetworkState>('idle')
 const activeUploadCount = ref(0)
 
 vi.mock('@/composables/useConnection', () => ({
   useConnection: () => ({ status: computed(() => connectionStatus.value) }),
-}))
-
-vi.mock('@/composables/useNetworkActivity', () => ({
-  useNetworkActivity: () => ({ state: computed(() => networkState.value) }),
 }))
 
 vi.mock('@/composables/useUploadQueue', async (importOriginal) => {
@@ -69,7 +63,6 @@ describe('StatusBar', () => {
     pinia = createPinia()
     setActivePinia(pinia)
     connectionStatus.value = 'online'
-    networkState.value = 'idle'
     activeUploadCount.value = 0
   })
 
@@ -77,7 +70,7 @@ describe('StatusBar', () => {
     vi.restoreAllMocks()
   })
 
-  it('renders slot, connection warnings with retry, network indicator states, and upload queue toggle', async () => {
+  it('renders slot, connection warnings with retry, and upload queue toggle', async () => {
     const router = makeRouter()
     await router.push('/')
     await router.isReady()
@@ -99,19 +92,7 @@ describe('StatusBar', () => {
     expect(wrapper.get('[data-slot-info]').text()).toBe('12 items')
     const statusLink = wrapper.get('a[href="/status"]')
     expect(statusLink.text()).toBe('status')
-    expect(wrapper.get('[aria-label="Network: idle"] span').classes()).toContain('bg-success')
     expect(wrapper.find('[aria-label="Upload queue"]').exists()).toBe(true)
-
-    // Fetching and prefetching states pulse warning dot.
-    networkState.value = 'fetching'
-    await nextTick()
-    expect(wrapper.get('[aria-label="Network: fetching"] span').classes()).toContain('bg-warning')
-
-    networkState.value = 'prefetch'
-    await nextTick()
-    expect(wrapper.get('[aria-label="Network: prefetch"] span').classes()).toContain(
-      'animate-pulse',
-    )
 
     // Offline and unreachable notices.
     connectionStatus.value = 'offline'

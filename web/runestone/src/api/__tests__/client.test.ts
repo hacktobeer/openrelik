@@ -19,13 +19,11 @@ import {
   clearCsrfToken,
   fetchCsrfToken,
   httpClient,
-  onActivity,
   onReachability,
   onUnauthorized,
   request,
   resolveUrl,
   upload,
-  type Activity,
 } from '@/api/client'
 import { ApiError } from '@/api/errors'
 import { readSession, writeSession } from '@/api/session'
@@ -401,67 +399,6 @@ describe('api/client', () => {
         expect((caught as DOMException).name).toBe('AbortError')
         expect(caught).not.toBeInstanceOf(ApiError)
         expect(reachabilityLog).toEqual([true])
-      } finally {
-        unsubscribe()
-      }
-    })
-  })
-
-  describe('onActivity tracking', () => {
-    it('increments and decrements loading, saving, and background around settled and rejected requests', async () => {
-      const snapshots: Activity[] = []
-      const unsubscribe = onActivity((current) => snapshots.push(current))
-
-      try {
-        expect(snapshots).toEqual([{ loading: 0, saving: 0, background: 0 }])
-
-        // 1. Settled GET -> loading 1 -> 0
-        let resolveGet: ((res: Response) => void) | undefined
-        fetchSpy.mockImplementationOnce(
-          () =>
-            new Promise<Response>((resolve) => {
-              resolveGet = resolve
-            }),
-        )
-        const getReq = httpClient.get('/folders/')
-        expect(snapshots.at(-1)).toEqual({ loading: 1, saving: 0, background: 0 })
-        resolveGet?.(jsonResponse({ ok: true }))
-        await getReq
-        expect(snapshots.at(-1)).toEqual({ loading: 0, saving: 0, background: 0 })
-
-        // 2. Rejected POST -> saving 1 -> 0
-        let resolvePost: ((res: Response) => void) | undefined
-        fetchSpy.mockImplementationOnce(
-          () =>
-            new Promise<Response>((resolve) => {
-              resolvePost = resolve
-            }),
-        )
-        const postReq = httpClient.post('/folders/', { name: 'x' }, { skipCsrf: true })
-        expect(snapshots.at(-1)).toEqual({ loading: 0, saving: 1, background: 0 })
-        resolvePost?.(jsonResponse({ detail: 'Boom' }, 500, 'Internal Server Error'))
-        await expect(postReq).rejects.toBeInstanceOf(ApiError)
-        expect(snapshots.at(-1)).toEqual({ loading: 0, saving: 0, background: 0 })
-
-        // 3. Settled and rejected background requests -> background 1 -> 0
-        let resolveBg: ((res: Response) => void) | undefined
-        fetchSpy.mockImplementationOnce(
-          () =>
-            new Promise<Response>((resolve) => {
-              resolveBg = resolve
-            }),
-        )
-        const bgReq = request('/folders/2/files/', { background: true })
-        expect(snapshots.at(-1)).toEqual({ loading: 0, saving: 0, background: 1 })
-        resolveBg?.(jsonResponse([]))
-        await bgReq
-        expect(snapshots.at(-1)).toEqual({ loading: 0, saving: 0, background: 0 })
-
-        fetchSpy.mockRejectedValueOnce(new TypeError('Failed to fetch'))
-        await expect(request('/folders/3/files/', { background: true })).rejects.toBeInstanceOf(
-          ApiError,
-        )
-        expect(snapshots.at(-1)).toEqual({ loading: 0, saving: 0, background: 0 })
       } finally {
         unsubscribe()
       }

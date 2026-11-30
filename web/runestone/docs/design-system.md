@@ -116,9 +116,9 @@ All tokens live in `src/assets/main.css` (and are enforced in CI by `src/assets/
 | `--color-danger-tint`      | `#3f1417`           | `#ffe0de`             | Danger badge fills, danger button hover fills.                                                                |
 | `--color-idle`             | `#898a9c`           | `#6a6a7a`             | Inactive, paused, or queued processes.                                                                        |
 | `--color-idle-tint`        | `#21212b`           | `#ececf1`             | Idle badge fills.                                                                                             |
-| `--color-brand-icon`       | `#77b5fb`           | `#4186e0`             | Solid folder and running-workflow/running-task icons (light lifts to OKLCH 0.62).                             |
+| `--color-brand-icon`       | `#77b5fb`           | `#4186e0`             | Solid folder and running-workflow icons (light lifts to OKLCH 0.62).                                          |
 | `--color-success-icon`     | `#7ecb9f`           | `#469a6b`             | Solid finished-workflow icons (3.45:1 light).                                                                 |
-| `--color-warning-icon`     | `#e8b45e`           | `#ac7c1c`             | Warning graphic icons (3.71:1 light).                                                                         |
+| `--color-warning-icon`     | `#e8b45e`           | `#ac7c1c`             | Warning and running-task spinner icons (3.71:1 light).                                                        |
 | `--color-danger-icon`      | `#f48684`           | `#d95356`             | Solid failed-workflow icons (3.95:1 light).                                                                   |
 
 ### Derived Tints Rule
@@ -261,7 +261,7 @@ Every primary console view conforms to a three-tier vertical architecture:
 │                                                              │ task inspect │
 ├──────────────────────────────────────────────────────────────┴──────────────┤
 │ 3. GROUNDING STATUS BAR (h-7 / 28px)                                        │
-│    [Counts / Totals]     [Net dot · Queue · metrics · settings · help · User]│
+│    [Counts / Totals]          [Queue · status · settings · help · User]     │
 └─────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -269,7 +269,7 @@ Every primary console view conforms to a three-tier vertical architecture:
 - **Tier 2: Work Area (`flex-1 min-h-0`)**: Edge-to-edge multi-pane flex layout.
   - _Primary Pane_: Expands flexibly (`min-w-0 flex-1`) with internal scroll containment.
   - _Side Pane_: Only where it shows what the primary pane cannot — a file's details and viewer inspector beside its content (`FileSidePanel.vue`), a workflow panel under the toolbar (`WorkflowPanel.vue`), or the selected workflow task inspector (`TaskInspector.vue`). Both `FileSidePanel.vue` (`416px` initial, `280px` min) and `FolderView`'s `TaskInspector.vue` (`256px` / `w-64` initial, `220px` min; `w-72` inside full-screen `WorkflowPanel`) are resizable by their left edge (`usePanelWidth`, capped at 60% viewport width, hidden below `xl` via `max-xl:hidden`). A plain folder listing has no side panel for row metadata: a pane that repeats a row's own columns earns no width.
-- **Tier 3: Grounding Status Bar (`h-7` / 28px)**: Anchored to the bottom (`bg-sunken border-t border-border`). Displays view counts and selection totals on the left, and connection status, network dot, upload queue toggle, `metrics`, `settings`, `help`, and account/sign-out controls on the right. No keyboard shortcut reminders: see §11.
+- **Tier 3: Grounding Status Bar (`h-7` / 28px)**: Anchored to the bottom (`bg-sunken border-t border-border`). Displays view counts and selection totals on the left, and connection status notices, upload queue toggle, `status`, `settings`, `help`, and account/sign-out controls on the right. No keyboard shortcut reminders: see §11.
 
 ### 3. Scroll Containment & Positioning Context
 
@@ -670,9 +670,9 @@ A console is used on hotel Wi-Fi, over VPNs and on congested links, not only on 
 ### The Five Rules
 
 1. **Never wait for data already seen.** Cached data renders at once; a refresh happens behind it and never blanks the screen.
-2. **One place per kind of waiting.** Data that is not there yet waits _where it will appear_; work on data already on screen is shown _in the status bar_; a pending change is shown _on its row_.
+2. **One place per kind of waiting.** Data that is not there yet waits _where it will appear_; background refreshes update cached data quietly in place; connectivity failures appear _in the status bar_; a pending change is shown _on its row_.
 3. **No flashing.** Every indicator appears only after the work has taken **200 ms**, and once visible stays at least **300 ms**. On a fast connection nothing flickers; on a slow one the operator sees at once that something is happening. Use `useDelayedFlag` — never hand-rolled timers.
-4. **No spinners, no skeleton shimmer.** Waiting is a muted line of text or a small pulsing dot. Nothing spins, slides or glows. **One exception:** a running task's status mark in the workflow flowchart (`TaskRunningIcon.vue`) is a `brand-icon` dot with a circling ring (matching `TASK_STATUS_TONE`), because it shows work in progress that may last minutes, not a network wait. Reduced motion stills it.
+4. **No spinners, no skeleton shimmer.** Waiting is a muted line of text or a small pulsing dot. Nothing spins, slides or glows. **One exception:** a running task's status mark in the workflow flowchart (`TaskRunningIcon.vue`) is a `warning-icon` dot with a circling ring (matching `TASK_STATUS_TONE`), because it shows work in progress that may last minutes, not a network wait. Reduced motion stills it.
 5. **No layout shift.** Space for a loading line is reserved before its text appears; indicators have fixed widths; placeholders have the height of the row they stand in for.
 
 ### The Situations
@@ -680,7 +680,7 @@ A console is used on hotel Wi-Fi, over VPNs and on congested links, not only on 
 | Situation                            | What the operator sees                                                                      | Where                                   |
 | :----------------------------------- | :------------------------------------------------------------------------------------------ | :-------------------------------------- |
 | Data never loaded, request in flight | `Loading {noun}…` (muted), after 200 ms                                                     | In place of the rows, via `<LoadState>` |
-| Refreshing data already on screen    | The rows stay; the network indicator shows a pulsing warning dot                            | Status bar                              |
+| Refreshing data already on screen    | The rows stay; cached data updates in place when the refresh answers                        | Quiet (no footer dot)                   |
 | First load failed                    | `Could not load {noun}: {reason}` (danger) + **Retry**                                      | In place of the rows, via `<LoadState>` |
 | Refresh failed, data still shown     | `Could not refresh — showing saved data ({reason})` (warning) + ghost **Retry**             | Under the rows, via `<LoadState>`       |
 | Loaded and empty                     | The view's empty message ("Empty folder…")                                                  | In place of the rows, via `<LoadState>` |
@@ -693,18 +693,6 @@ A console is used on hotel Wi-Fi, over VPNs and on congested links, not only on 
 
 "Empty" and "not loaded yet" must never look alike: which message shows is decided by the data's own load state (`idle` / `loading` / `success` / `error`), never by a view-wide flag.
 
-### The Network Indicator
-
-The status bar (`StatusBar.vue`) always shows one network indicator, right-aligned as a `size-1.5 rounded-full` dot with no visible text label so state changes never shift surrounding layout:
-
-| State      | Dot                        | Tooltip                                                     | Meaning                                                     |
-| :--------- | :------------------------- | :---------------------------------------------------------- | :---------------------------------------------------------- |
-| `idle`     | `bg-success`, still        | `Nothing loading`                                           | Nothing in flight                                           |
-| `fetching` | `bg-warning animate-pulse` | `Talking to the server`                                     | Loads or saves the operator is waiting for                  |
-| `prefetch` | `bg-warning animate-pulse` | `Loading folders ahead of time, so opening them is instant` | Only background requests loading data ahead of the operator |
-
-`fetching` wins over `prefetch`. The indicator follows the same 200 ms / 300 ms timing, exposes `aria-label="Network: ${network}"` (not an ARIA live region, since announcing every transition would be noise), and explains itself in `v-tooltip`. It is fed by the API client's count of requests in flight, so views never wire it themselves.
-
 ### The Pulsing Dot (`StatusDot.vue`)
 
 The one animated waiting mark in the system is isolated in `src/components/base/StatusDot.vue`:
@@ -713,7 +701,7 @@ The one animated waiting mark in the system is isolated in `src/components/base/
 <StatusDot tone="brand" pulse />
 ```
 
-`tone="brand"` next to row text (`creating…`, `saving…`, `deleting…`) and running task badges; `tone="warning"` in the network indicator (`fetching` / `prefetch`); `tone="success"` without `pulse` for `idle`. Reduced motion (§12) stills it.
+`tone="brand"` next to row text (`creating…`, `saving…`, `deleting…`) and pending inline controls. Reduced motion (§12) stills it.
 
 ### Wording
 

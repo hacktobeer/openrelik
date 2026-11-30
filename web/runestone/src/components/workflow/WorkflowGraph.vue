@@ -63,14 +63,7 @@ import {
   type GraphNode,
   type StackSummary,
 } from '@/components/workflow/graphLayout'
-import {
-  everyGroup,
-  groupOf,
-  mergeProblem,
-  STATUS_LABEL,
-  TASK_STATUS_TONE,
-  unchainable,
-} from '@/utils/workflow'
+import { everyGroup, groupOf, mergeProblem, STATUS_LABEL, unchainable } from '@/utils/workflow'
 import type { Task, TaskGroup, TaskStatus, Workflow, WorkflowInput } from '@/types/workflow'
 import { count, formatDuration, formatSize } from '@/utils/format'
 import { isTyping } from '@/utils/keyboard'
@@ -555,9 +548,8 @@ const ARROW_MARKERS = [
 
 function arrowFor(status: TaskStatus): string {
   if (props.workflow.draft) return `${arrowId}-muted`
-  const tone = TASK_STATUS_TONE[status]
-  if (tone === 'brand') return `${arrowId}-brand`
-  if (tone === 'danger') return `${arrowId}-danger`
+  if (status === 'running') return `${arrowId}-brand`
+  if (status === 'failed') return `${arrowId}-danger`
   return `${arrowId}-muted`
 }
 

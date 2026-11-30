@@ -27,7 +27,6 @@ limitations under the License.
  * - JSON serialization, native body pass-through and blob responses
  * - A timeout for servers that never start answering
  * - Chunked uploads with byte-level progress (`upload()`, the one XHR path)
- * - A count of requests in flight, for one app-wide activity indicator
  * - Whether the server is reachable, from how the latest requests went
  * - Every failure rejects with an `ApiError`
  */
@@ -57,18 +56,6 @@ export interface RequestOptions extends Omit<RequestInit, 'body'> {
    * Reading the body is not limited, so slow downloads of large responses still finish.
    */
   timeoutMs?: number
-  /** Prefetches and other work the user did not ask for: counted as `background` activity. */
-  background?: boolean
-}
-
-/** Requests in flight, split by what they do. */
-export interface Activity {
-  /** Reads the user is waiting for. */
-  loading: number
-  /** Writes the user is waiting for. */
-  saving: number
-  /** Prefetches: work ahead of the user, nobody is waiting for it. */
-  background: number
 }
 
 const CSRF_HEADER = 'X-CSRF-Token'
@@ -83,18 +70,6 @@ let refreshPromise: Promise<boolean> | null = null
 let sessionGeneration = 0
 let csrfPromise: Promise<string | null> | null = null
 let unauthorizedHandler: (() => void) | null = null
-const activity: Activity = { loading: 0, saving: 0, background: 0 }
-const activityListeners = new Set<(activity: Activity) => void>()
-
-/**
- * Subscribes to the number of requests in flight. Called at once with the
- * current count and on every change. Returns the unsubscribe function.
- */
-export function onActivity(listener: (activity: Activity) => void): () => void {
-  activityListeners.add(listener)
-  listener({ ...activity })
-  return () => activityListeners.delete(listener)
-}
 
 let reachable = true
 const reachabilityListeners = new Set<(reachable: boolean) => void>()
@@ -114,11 +89,6 @@ function setReachable(next: boolean): void {
   if (next === reachable) return
   reachable = next
   for (const listener of reachabilityListeners) listener(reachable)
-}
-
-function trackActivity(kind: keyof Activity, delta: 1 | -1): void {
-  activity[kind] += delta
-  for (const listener of activityListeners) listener({ ...activity })
 }
 
 /**
@@ -386,7 +356,7 @@ async function send(
   options: RequestOptions,
   retried = { auth: false, csrf: false },
 ): Promise<Response> {
-  // `responseType` and `background` are left in `init`; fetch ignores keys it does not know.
+  // `responseType` is left in `init`; fetch ignores keys it does not know.
   const {
     body: rawBody,
     params,
@@ -447,21 +417,6 @@ async function send(
  * The core fetch request engine.
  */
 export async function request<T>(endpoint: string, options: RequestOptions = {}): Promise<T> {
-  const kind: keyof Activity = options.background
-    ? 'background'
-    : SAFE_METHODS.has((options.method || 'GET').toUpperCase())
-      ? 'loading'
-      : 'saving'
-  trackActivity(kind, 1)
-  try {
-    return await receive<T>(endpoint, options)
-  } finally {
-    trackActivity(kind, -1)
-  }
-}
-
-/** Sends the request and parses the response body; activity is counted by the caller. */
-async function receive<T>(endpoint: string, options: RequestOptions): Promise<T> {
   const response = await send(endpoint, options)
 
   if (options.responseType === 'response') return response as T
@@ -490,16 +445,14 @@ export interface UploadOptions {
  * POSTs a body with byte-level progress, the one place XMLHttpRequest is used:
  * fetch cannot report upload progress. It shares everything else with
  * `request()` — CSRF header and its one retry, the shared session refresh,
- * `ApiError` failures, reachability and the activity count — through the same
- * helpers, so uploads behave like every other write.
+ * `ApiError` failures, and reachability — through the same helpers, so uploads
+ * behave like every other write.
  *
  * There is no response-header timeout here (`request()` has one): an upload is
  * slow by nature. Instead it is given up on only when it stops moving.
  */
 export function upload<T>(endpoint: string, options: UploadOptions): Promise<T> {
-  // Counted once for the whole call, retries included.
-  trackActivity('saving', 1)
-  return sendUpload<T>(endpoint, options).finally(() => trackActivity('saving', -1))
+  return sendUpload<T>(endpoint, options)
 }
 
 interface UploadAnswer {

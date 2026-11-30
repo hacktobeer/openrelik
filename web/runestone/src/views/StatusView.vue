@@ -118,7 +118,6 @@ const updatedAt = computed(() =>
 )
 
 const refresh = ref(0)
-const background = ref(false)
 const controller = new AbortController()
 
 function fetchLive(force: boolean, quietly: boolean): void {
@@ -130,17 +129,16 @@ function retryCluster(): void {
 }
 
 function retryWorkflows(): void {
-  loadActiveWorkflows({ force: true, background: false, signal: controller.signal })
+  loadActiveWorkflows({ force: true, signal: controller.signal })
 }
 
 function retryStorage(): void {
-  loadStorageStatus({ force: true, background: false, signal: controller.signal })
+  loadStorageStatus({ force: true, signal: controller.signal })
 }
 
 function refreshNow(quietly = false): void {
   // Don't pile up overlapping auto-refresh requests when the server is busy.
   if (quietly && (clusterState.value.isFetching || workflowsState.value.isFetching)) return
-  background.value = quietly
   if (showMetrics.value) refresh.value++
   fetchLive(true, quietly)
 }
@@ -316,7 +314,6 @@ onUnmounted(() => {
               :step="step"
               :resolution="resolution"
               :refresh="refresh"
-              :background="background"
             />
           </div>
         </div>

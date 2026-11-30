@@ -24,7 +24,7 @@ limitations under the License.
 import { httpClient, type RequestOptions } from '@/api/client'
 import type { DirectoryUser, GroupRecord } from '@/api/types'
 
-type CallOptions = Pick<RequestOptions, 'signal' | 'background'>
+type CallOptions = Pick<RequestOptions, 'signal'>
 
 export const directoryApi = {
   /** Users whose name or username contains `query`; none for an empty query. */

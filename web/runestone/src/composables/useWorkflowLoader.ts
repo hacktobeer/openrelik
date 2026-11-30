@@ -65,7 +65,7 @@ export function useWorkflowLoader(folder: () => Item | undefined): UseWorkflowLo
       : { folderId: item.id, workflowId: item.workflowId }
   })
 
-  function load(force = false, background = false): void {
+  function load(force = false): void {
     controller?.abort()
     controller = null
     const current = target.value
@@ -74,7 +74,6 @@ export function useWorkflowLoader(folder: () => Item | undefined): UseWorkflowLo
     loadWorkflow(current.folderId, current.workflowId, {
       signal: controller.signal,
       force,
-      background,
     }).catch((err: unknown) => {
       // A missing workflow shows as a plain folder; the rest is in `state`.
       if (err instanceof ApiError && (err.status === 401 || err.status === 404)) return
@@ -130,7 +129,7 @@ export function useWorkflowLoader(folder: () => Item | undefined): UseWorkflowLo
    */
   function settle(tries: number): void {
     refreshListing()
-    load(true, true)
+    load(true)
     settleTimer = setTimeout(() => {
       if (listingFailed() && tries > 1) settle(tries - 1)
     }, POLL_MS)
@@ -156,7 +155,7 @@ export function useWorkflowLoader(folder: () => Item | undefined): UseWorkflowLo
         // A listing refresh that failed is tried again with the next poll.
         if (listingFailed()) refreshListing()
         // On a slow link a poll can outlast the interval: let it finish.
-        if (!queryState(workflowKeys.workflow(current.workflowId)).isFetching) load(true, true)
+        if (!queryState(workflowKeys.workflow(current.workflowId)).isFetching) load(true)
       }, POLL_MS)
     },
     { immediate: true },

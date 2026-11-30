@@ -131,12 +131,11 @@ async function fetchWorkflow(
   folderId: number,
   workflowId: number,
   signal: AbortSignal,
-  background: boolean,
 ): Promise<void> {
   const workflowsStore = useWorkflowsStore()
   const epoch = sessionEpoch
   const runsBefore = runs.get(workflowId) ?? 0
-  const record = await api.workflows.get(folderId, workflowId, { signal, background })
+  const record = await api.workflows.get(folderId, workflowId, { signal })
   if (epoch !== sessionEpoch) return
   // Edits the server has not got yet win over what it had.
   if (unsaved.has(workflowId) || saves.has(workflowId)) return
@@ -172,11 +171,11 @@ function listNewOutputs(before: Workflow | undefined, after: Workflow): void {
 export function loadWorkflow(
   folderId: number,
   workflowId: number,
-  options: { signal?: AbortSignal; force?: boolean; background?: boolean } = {},
+  options: { signal?: AbortSignal; force?: boolean } = {},
 ): Promise<void> {
   return ensure(
     workflowKeys.workflow(workflowId),
-    (signal) => fetchWorkflow(folderId, workflowId, signal, options.background ?? false),
+    (signal) => fetchWorkflow(folderId, workflowId, signal),
     { signal: options.signal, force: options.force },
   )
 }
@@ -873,7 +872,7 @@ export function followWorkflow(folderId: number): void {
       followed.delete(id)
       return
     }
-    loadWorkflow(folderId, id, { force: true, background: true }).then(
+    loadWorkflow(folderId, id, { force: true }).then(
       () => {
         if (epoch !== sessionEpoch) return
         const updated = workflowsStore.workflowOf(folderId)

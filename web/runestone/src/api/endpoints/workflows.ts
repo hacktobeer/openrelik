@@ -29,7 +29,7 @@ import type {
   WorkflowTemplateRecord,
 } from '@/api/types'
 
-type CallOptions = Pick<RequestOptions, 'signal' | 'background'>
+type CallOptions = Pick<RequestOptions, 'signal'>
 
 export const workflowsApi = {
   /** Active workflows in folders the current user can view. */

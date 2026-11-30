@@ -115,14 +115,14 @@ describe('useByteChunks', () => {
       7,
       0,
       CHUNK_SIZE - 1,
-      expect.objectContaining({ background: true }),
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
     )
     expect(api.files.readRange).toHaveBeenNthCalledWith(
       2,
       7,
       CHUNK_SIZE,
       CHUNK_SIZE * 2 - 1,
-      expect.objectContaining({ background: true }),
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
     )
 
     chunk0.resolve(makeRangeBytes(0, CHUNK_SIZE - 1))

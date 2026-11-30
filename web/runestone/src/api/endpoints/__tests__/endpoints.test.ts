@@ -95,7 +95,7 @@ describe('api/endpoints', () => {
       const postSpy = vi.spyOn(httpClient, 'post').mockResolvedValue([])
       const deleteSpy = vi.spyOn(httpClient, 'delete').mockResolvedValue(undefined)
       const controller = new AbortController()
-      const callOpts = { signal: controller.signal, background: true }
+      const callOpts = { signal: controller.signal }
 
       await api.directory.searchUsers('alice', callOpts)
       expect(postSpy).toHaveBeenLastCalledWith(
@@ -157,8 +157,9 @@ describe('api/endpoints', () => {
       expect(api.files.downloadUrl(77)).toBe('/api/v1/files/77/download_stream')
 
       const getSpy = vi.spyOn(httpClient, 'get').mockResolvedValueOnce({ id: 77 })
-      await api.files.getFile(77, { background: true })
-      expect(getSpy).toHaveBeenCalledWith('/files/77', { background: true })
+      const controller = new AbortController()
+      await api.files.getFile(77, { signal: controller.signal })
+      expect(getSpy).toHaveBeenCalledWith('/files/77', { signal: controller.signal })
 
       const deleteSpy = vi.spyOn(httpClient, 'delete').mockResolvedValueOnce(undefined)
       await api.files.deleteFile(77)
@@ -207,13 +208,12 @@ describe('api/endpoints', () => {
           headers: { 'Content-Range': 'bytes 100-103/1000' },
         }),
       )
-      const bytes = await api.files.readRange(5, 100, 103, { background: true })
+      const bytes = await api.files.readRange(5, 100, 103)
       expect([...bytes]).toEqual([10, 20, 30, 40])
       expect(getSpy).toHaveBeenCalledWith(
         '/files/5/download',
         expect.objectContaining({
           headers: { Range: 'bytes=100-103' },
-          background: true,
           responseType: 'response',
         }),
       )
@@ -270,9 +270,13 @@ describe('api/endpoints', () => {
       })
 
       getSpy.mockResolvedValueOnce({ folders: [], page: 2, page_size: 25, total_count: 0 })
-      await api.folders.getAllFolders({ page: 2.8, pageSize: 25, q: 'acme' }, { background: true })
+      const controller = new AbortController()
+      await api.folders.getAllFolders(
+        { page: 2.8, pageSize: 25, q: 'acme' },
+        { signal: controller.signal },
+      )
       expect(getSpy).toHaveBeenLastCalledWith('/folders/all/', {
-        background: true,
+        signal: controller.signal,
         params: { page: 2, page_size: 25, q: 'acme' },
       })
 
@@ -379,8 +383,11 @@ describe('api/endpoints', () => {
         template_id: 99,
       })
 
-      await api.workflows.listTemplates({ background: true })
-      expect(getSpy).toHaveBeenLastCalledWith('/workflows/templates/', { background: true })
+      const controller = new AbortController()
+      await api.workflows.listTemplates({ signal: controller.signal })
+      expect(getSpy).toHaveBeenLastCalledWith('/workflows/templates/', {
+        signal: controller.signal,
+      })
 
       await api.workflows.createTemplate(5, 'Triage Template')
       expect(postSpy).toHaveBeenLastCalledWith('/workflows/templates/', {

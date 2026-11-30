@@ -37,7 +37,7 @@ let sessionEpoch = 0
 
 async function fetchWorkers(signal: AbortSignal): Promise<void> {
   const epoch = sessionEpoch
-  const tasks = await api.taskqueue.registeredTasks({ signal, background: true })
+  const tasks = await api.taskqueue.registeredTasks({ signal })
   if (epoch !== sessionEpoch) return
   workers.value = tasks.map(mapRegisteredTask).sort((a, b) => a.name.localeCompare(b.name))
 }

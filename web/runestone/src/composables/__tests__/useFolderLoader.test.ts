@@ -229,11 +229,11 @@ describe('useFolderLoader', () => {
 
     expect(api.folders.getAllFolders).toHaveBeenCalledWith(
       { page: 1, pageSize: 40 },
-      expect.objectContaining({ background: true }),
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
     )
     expect(api.folders.getSubfolders).toHaveBeenCalledWith(
       7,
-      expect.objectContaining({ background: true }),
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
     )
   })
 

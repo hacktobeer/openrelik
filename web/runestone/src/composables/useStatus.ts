@@ -58,7 +58,6 @@ export function loadClusterStatus(options: LoadStatusOptions = {}): Promise<void
       const epoch = sessionEpoch
       const data = await api.taskqueue.status({
         signal: reqSignal,
-        background,
         refresh: force && !background,
       })
       if (epoch !== sessionEpoch) return
@@ -69,12 +68,12 @@ export function loadClusterStatus(options: LoadStatusOptions = {}): Promise<void
 }
 
 export function loadActiveWorkflows(options: LoadStatusOptions = {}): Promise<void> {
-  const { force = false, background = false, signal } = options
+  const { force = false, signal } = options
   return ensure(
     WORKFLOWS_KEY,
     async (reqSignal) => {
       const epoch = sessionEpoch
-      const data = await api.workflows.active({ signal: reqSignal, background })
+      const data = await api.workflows.active({ signal: reqSignal })
       if (epoch !== sessionEpoch) return
       activeWorkflows.value = data
     },
@@ -83,14 +82,13 @@ export function loadActiveWorkflows(options: LoadStatusOptions = {}): Promise<vo
 }
 
 export function loadStorageStatus(options: LoadStatusOptions = {}): Promise<void> {
-  const { force = false, background = false, signal } = options
+  const { force = false, signal } = options
   return ensure(
     STORAGE_KEY,
     async (reqSignal) => {
       const epoch = sessionEpoch
       const data = await api.configs.status({
         signal: reqSignal,
-        background,
         refresh: force,
       })
       if (epoch !== sessionEpoch) return

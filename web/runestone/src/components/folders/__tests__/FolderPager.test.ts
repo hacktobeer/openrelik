@@ -22,50 +22,25 @@ import FolderPager from '@/components/folders/FolderPager.vue'
 import { directives } from '@/directives'
 
 describe('FolderPager', () => {
-  it('renders an empty range when total is null while first page loads', () => {
+  it.each([
+    { label: 'while first page loads', total: null, from: 0, to: 0 },
+    { label: 'when total is zero', total: 0, from: 0, to: 0 },
+    { label: 'when all folders fit on one page', total: 12, from: 1, to: 12 },
+  ])('does not render when there is nothing to paginate ($label)', ({ total, from, to }) => {
     const wrapper = mount(FolderPager, {
       props: {
         page: 1,
         lastPage: 1,
-        from: 0,
-        to: 0,
-        total: null,
+        from,
+        to,
+        total,
         hasPrev: false,
         hasNext: false,
       },
       global: { plugins: [directives] },
     })
 
-    const nav = wrapper.get('nav[aria-label="Pages"]')
-    const rangeSpan = nav.findAll('span')[0]!
-    expect(rangeSpan.text()).toBe('')
-    expect(rangeSpan.attributes('style')).toContain('width: 10ch')
-    expect(nav.text()).toContain('page 1 of 1')
-
-    const prevBtn = wrapper.get('button[aria-label="Previous page"]')
-    const nextBtn = wrapper.get('button[aria-label="Next page"]')
-    expect(prevBtn.attributes('disabled')).toBeDefined()
-    expect(nextBtn.attributes('disabled')).toBeDefined()
-
-    wrapper.unmount()
-  })
-
-  it('renders "no folders" when total is zero', () => {
-    const wrapper = mount(FolderPager, {
-      props: {
-        page: 1,
-        lastPage: 1,
-        from: 0,
-        to: 0,
-        total: 0,
-        hasPrev: false,
-        hasNext: false,
-      },
-      global: { plugins: [directives] },
-    })
-
-    expect(wrapper.text()).toContain('no folders')
-    expect(wrapper.text()).toContain('page 1 of 1')
+    expect(wrapper.find('nav[aria-label="Pages"]').exists()).toBe(false)
 
     wrapper.unmount()
   })

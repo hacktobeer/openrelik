@@ -46,14 +46,14 @@ The app is a high-density technical console instrument, not a consumer web app. 
 - **Never fetch what is still fresh**: Every server read goes through `useQueryCache` (`src/composables/useQueryCache.ts`, `ensure(key, fetcher)`): fresh keys (`DEFAULT_STALE_MS = 30_000`; `5 min` for slow-changing data like workers and folder roles) cost no request, and concurrent callers share one request. Never call `api.*` directly from views or components for reads. **One exception:** entering a folder (or top-level page) always refetches its listing behind cached rows (`load(id, { revalidate: true })`) because task outputs and collaborators' uploads land out of band; folder details and ancestors keep the 30 s rule.
 - **Per-entity load states**: Every piece of data carries its own `QueryState` (`idle` / `loading` / `success` / `error` plus `isFetching`). Never decide "empty" vs "not loaded" from a view-wide `isLoading` flag.
 - **Write mutations into the cache instead of refetching**: Upsert the server response into normalized stores (`items`, `rootPages`, `workflows`); call `markFresh()` for states known without asking (e.g., a newly created folder is empty); call `invalidate()` only when the server is sole truth.
-- **Spend the network on active work**: Run independent requests in parallel (no waterfalls), skip requests whose data is already known (e.g., no `GET /folders/{id}` when the path is loaded), pass an `AbortSignal` and cancel abandoned work, and mark prefetches `background: true` (`useFolderPrefetch`, `useRootPager`). Skip prefetching when offline or on constrained links (`connectionIsConstrained()` in `src/composables/useConnection.ts`).
+- **Spend the network on active work**: Run independent requests in parallel (no waterfalls), skip requests whose data is already known (e.g., no `GET /folders/{id}` when the path is loaded), and pass an `AbortSignal` to cancel abandoned work. Skip prefetching when offline or on constrained links (`connectionIsConstrained()` in `src/composables/useConnection.ts`).
 - **Never read a whole file into the page**: Files may be multi-gigabyte disk images. Viewers read byte ranges (`api.files.readRange` via `useByteChunks` 32 × 64 KiB LRU or `useRangeText` 1 MiB sequential chunks with `StreamStatusBar` asking before loading > 256 MiB into memory) and draw only visible rows (`useRowScroller`). Downloads stream straight to disk (`useDownload`). Uploads send one chunk at a time per file (`useUploadQueue`).
-- **Show waiting consistently**: Use `<LoadState>` for listings, row states for pending mutations, and `StatusBar`'s network indicator (`useNetworkActivity`, `useConnection`) for background activity. All loading flags pass through `useDelayedFlag` (show after 200 ms, hold ≥ 300 ms).
+- **Show waiting consistently**: Use `<LoadState>` for listings, row states for pending mutations, and `StatusBar`'s connectivity notices (`useConnection`) when offline or unreachable. All loading flags pass through `useDelayedFlag` (show after 200 ms, hold ≥ 300 ms).
 - **Fail gracefully**: Keep showing saved data when a refresh fails, offer Retry, and auto-refresh stale/failed views on focus/visibility/reconnect (`useAutoRefresh`). Requests time out after `DEFAULT_TIMEOUT_MS` (30 s in `src/api/client.ts`).
 
 Recipe for a new endpoint:
 
-1. Add the typed call in `src/api/endpoints/`, accepting `CallOptions = Pick<RequestOptions, 'signal' | 'background'>`, and register it in `src/api/index.ts`. Server response shapes live in `src/api/types.ts`.
+1. Add the typed call in `src/api/endpoints/`, accepting `CallOptions = Pick<RequestOptions, 'signal'>`, and register it in `src/api/index.ts`. Server response shapes live in `src/api/types.ts`.
 2. Give the data a cache key (see `folderKeys` in `useFolderLoader.ts`) and a fetcher that writes into a normalized Pinia store.
 3. Load it with `ensure()` from a composable loader and wire view refresh with `useAutoRefresh`.
 4. Render load/error/empty states with `<LoadState>` and pending edits on their rows.
@@ -165,7 +165,7 @@ Every route except `/login` requires an authenticated session; the guard hydrate
 7. **Types (`src/types/`)**:
    - App domain types (`item.ts`, `worker.ts`, `workflow.ts`). Server DTO shapes stay in `src/api/types.ts`. Type declarations only (no runtime values); import with `import type`.
 8. **API (`src/api/`)**:
-   - `client.ts` (native `fetch`, CSRF, 401 refresh-and-retry, 30 s timeout, `onActivity`, `onReachability`, XHR `upload()`), `endpoints/*.ts` (`auth`, `configs`, `directory`, `files`, `folders`, `metrics`, `taskqueue`, `users`, `workflows`), `errors.ts` (`ApiError`, `errorMessage`), `session.ts` (guarded `sessionStorage`; use this or `useRemembered` for `localStorage` so blocked storage never throws).
+   - `client.ts` (native `fetch`, CSRF, 401 refresh-and-retry, 30 s timeout, `onReachability`, XHR `upload()`), `endpoints/*.ts` (`auth`, `configs`, `directory`, `files`, `folders`, `metrics`, `taskqueue`, `users`, `workflows`), `errors.ts` (`ApiError`, `errorMessage`), `session.ts` (guarded `sessionStorage`; use this or `useRemembered` for `localStorage` so blocked storage never throws).
 
 ### Disconnected Component Communication (No EventBus)
 

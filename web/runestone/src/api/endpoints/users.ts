@@ -23,7 +23,7 @@ limitations under the License.
 
 import { httpClient, type RequestOptions } from '@/api/client'
 
-type CallOptions = Pick<RequestOptions, 'signal' | 'background'>
+type CallOptions = Pick<RequestOptions, 'signal'>
 
 export interface ApiKeyRecord {
   id: number

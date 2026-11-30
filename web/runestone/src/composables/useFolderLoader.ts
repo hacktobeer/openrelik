@@ -114,12 +114,8 @@ export interface RootPageRef {
   size: number
 }
 
-async function fetchRootPage(
-  { page, size }: RootPageRef,
-  signal: AbortSignal,
-  background = false,
-): Promise<void> {
-  const result = await api.folders.getAllFolders({ page, pageSize: size }, { signal, background })
+async function fetchRootPage({ page, size }: RootPageRef, signal: AbortSignal): Promise<void> {
+  const result = await api.folders.getAllFolders({ page, pageSize: size }, { signal })
   useItemsStore().upsertListed(result.folders.map((folder) => mapFolderToItem(folder)))
   useRootPagesStore().setRootPage(folderKeys.rootPage(page, size), {
     ids: result.folders.map((folder) => folder.id),
@@ -130,13 +126,13 @@ async function fetchRootPage(
 }
 
 /**
- * Loads a top-level page ahead of time, as a background request. Opening
- * that page then joins this request instead of starting another. Never rejects.
+ * Loads a top-level page ahead of time. Opening that page then joins this
+ * request instead of starting another. Never rejects.
  */
 export function prefetchRootPage(ref: RootPageRef, signal: AbortSignal): Promise<void> {
   return ensure(
     folderKeys.rootPage(ref.page, ref.size),
-    (fetchSignal) => fetchRootPage(ref, fetchSignal, true),
+    (fetchSignal) => fetchRootPage(ref, fetchSignal),
     { signal },
   ).catch(() => {
     // Retried when the page is opened (failed data counts as stale).
@@ -150,24 +146,16 @@ async function fetchFolder(folderId: number, signal: AbortSignal): Promise<void>
   useItemsStore().upsertItems(mapFolderChain(await api.folders.getFolder(folderId, { signal })))
 }
 
-async function fetchSubfolders(
-  folderId: number,
-  signal: AbortSignal,
-  background = false,
-): Promise<void> {
-  const subfolders = await api.folders.getSubfolders(folderId, { signal, background })
+async function fetchSubfolders(folderId: number, signal: AbortSignal): Promise<void> {
+  const subfolders = await api.folders.getSubfolders(folderId, { signal })
   useItemsStore().setSubfolders(
     folderId,
     subfolders.map((subfolder) => mapFolderToItem(subfolder, folderId)),
   )
 }
 
-async function fetchFiles(
-  folderId: number,
-  signal: AbortSignal,
-  background = false,
-): Promise<void> {
-  const files = await api.folders.getFolderFiles(folderId, { signal, background })
+async function fetchFiles(folderId: number, signal: AbortSignal): Promise<void> {
+  const files = await api.folders.getFolderFiles(folderId, { signal })
   // The listing includes deleted files; the explorer must not.
   useItemsStore().setFiles(
     folderId,
@@ -176,9 +164,9 @@ async function fetchFiles(
 }
 
 /**
- * Loads what a folder holds — subfolders and files — ahead of time, as
- * background requests (not shown as activity). If the user then opens the
- * folder, the view joins these instead of starting its own. Never rejects.
+ * Loads what a folder holds — subfolders and files — ahead of time. If the
+ * user then opens the folder, the view joins these instead of starting its
+ * own. Never rejects.
  */
 export function prefetchFolderContents(folderId: number, signal: AbortSignal): Promise<void> {
   const swallow = () => {
@@ -187,10 +175,10 @@ export function prefetchFolderContents(folderId: number, signal: AbortSignal): P
   return Promise.all([
     ensure(
       folderKeys.subfolders(folderId),
-      (fetchSignal) => fetchSubfolders(folderId, fetchSignal, true),
+      (fetchSignal) => fetchSubfolders(folderId, fetchSignal),
       { signal },
     ).catch(swallow),
-    ensure(folderKeys.files(folderId), (fetchSignal) => fetchFiles(folderId, fetchSignal, true), {
+    ensure(folderKeys.files(folderId), (fetchSignal) => fetchFiles(folderId, fetchSignal), {
       signal,
     }).catch(swallow),
   ]).then(swallow)

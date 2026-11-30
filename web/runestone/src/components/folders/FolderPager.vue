@@ -22,9 +22,8 @@ import { ChevronLeft, ChevronRight } from '@/components/icons'
 /**
  * FolderPager — page controls under the paginated top-level list
  *
- * Always shown at the top level, also when everything fits on one page, so
- * the controls are where the operator expects them; they disable instead of
- * disappearing. Fixed height and fixed-width numbers: paging moves nothing.
+ * Shown only when the list spans more than one page. Fixed height and
+ * fixed-width numbers: paging moves nothing.
  */
 const props = defineProps<{
   page: number
@@ -39,22 +38,16 @@ const props = defineProps<{
 
 const emit = defineEmits<{ prev: []; next: [] }>()
 
-const range = computed(() => {
-  if (props.total === null) return ''
-  if (props.total === 0) return 'no folders'
-  return `${props.from}–${props.to} of ${props.total}`
-})
+const range = computed(() => (props.total ? `${props.from}–${props.to} of ${props.total}` : ''))
 
 /** Room for the widest range at this total ("123–123 of 123"). */
-const rangeWidth = computed(() => {
-  const digits = String(props.total ?? 0).length
-  return Math.max(digits * 3 + 5, 'no folders'.length)
-})
+const rangeWidth = computed(() => String(props.total ?? 0).length * 3 + 5)
 const pageWidth = computed(() => String(props.lastPage).length * 2 + 'page  of '.length)
 </script>
 
 <template>
   <nav
+    v-if="lastPage > 1"
     class="flex h-9 shrink-0 items-center gap-3 border-t border-border bg-surface px-3 text-dense"
     aria-label="Pages"
   >

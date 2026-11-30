@@ -83,7 +83,7 @@ const byName = (a: WorkflowTemplate, b: WorkflowTemplate) => a.name.localeCompar
 
 async function fetchTemplates(signal: AbortSignal): Promise<void> {
   const epoch = sessionEpoch
-  const records = await api.workflows.listTemplates({ signal, background: true })
+  const records = await api.workflows.listTemplates({ signal })
   if (epoch !== sessionEpoch) return
   templates.value = records.map(mapTemplate).sort(byName)
 }

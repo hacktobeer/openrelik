@@ -98,7 +98,7 @@ export function useByteChunks(fileId: () => number, size: () => number): UseByte
     return ensure(
       key(index, id),
       async (signal) => {
-        const bytes = await api.files.readRange(id, start, end, { signal, background: true })
+        const bytes = await api.files.readRange(id, start, end, { signal })
         if (id !== activeId) return
         chunks.set(index, bytes)
         evict()

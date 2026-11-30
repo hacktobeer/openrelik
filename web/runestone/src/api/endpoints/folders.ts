@@ -24,8 +24,8 @@ import type { Folder, FolderDetail, FolderFile, FolderPage, FolderRole } from '@
 /** Roles a folder can be shared with. */
 export type ShareRole = Extract<FolderRole, 'Editor' | 'Viewer'>
 
-/** Per-call options that endpoints pass through: cancellation, and background for prefetches. */
-type CallOptions = Pick<RequestOptions, 'signal' | 'background'>
+/** Per-call options that endpoints pass through. */
+type CallOptions = Pick<RequestOptions, 'signal'>
 
 export const foldersApi = {
   /**

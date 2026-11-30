@@ -21,7 +21,7 @@ limitations under the License.
 import { httpClient, type RequestOptions } from '@/api/client'
 import type { RegisteredTask, TaskqueueStatus } from '@/api/types'
 
-type CallOptions = Pick<RequestOptions, 'signal' | 'background'>
+type CallOptions = Pick<RequestOptions, 'signal'>
 
 export interface TaskqueueStatusOptions extends CallOptions {
   /** Ask the server to bypass its short cache cooldown. */

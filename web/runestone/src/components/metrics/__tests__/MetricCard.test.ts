@@ -196,8 +196,7 @@ describe('MetricCard', () => {
     expect(second.find('svg').exists()).toBe(true)
     expect(second.text()).toContain('strings')
 
-    // Switching to an unloaded range must not show the old range's chart while loading,
-    // and must use background: false even if props.background was true from an earlier auto-refresh.
+    // Switching to an unloaded range must not show the old range's chart while loading.
     let resolveNext!: (val: MetricSeries[]) => void
     tasksSpy.mockImplementationOnce(
       () =>
@@ -205,12 +204,12 @@ describe('MetricCard', () => {
           resolveNext = resolve
         }),
     )
-    await second.setProps({ range: 86400, step: 3600, resolution: '1h', background: true })
+    await second.setProps({ range: 86400, step: 3600, resolution: '1h' })
     await flushPromises()
     expect(second.find('svg').exists()).toBe(false)
     expect(tasksSpy).toHaveBeenLastCalledWith(
       expect.objectContaining({ range: 86400 }),
-      expect.objectContaining({ background: false }),
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
     )
 
     resolveNext([])

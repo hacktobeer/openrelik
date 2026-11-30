@@ -34,7 +34,7 @@ defineProps<{ status: TaskStatus }>()
 const TONE_CLASS: Record<TaskStatusTone, string> = {
   success:
     '-mx-px text-success-icon [&_circle]:fill-current [&_path]:stroke-surface [&_path]:stroke-3',
-  brand: '-mx-px text-brand-icon',
+  warning: '-mx-px text-warning-icon',
   idle: 'text-idle',
   danger:
     '-mx-px text-danger-icon [&_circle]:fill-current [&_line]:stroke-surface [&_line]:stroke-3',

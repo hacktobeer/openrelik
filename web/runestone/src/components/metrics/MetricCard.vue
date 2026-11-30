@@ -55,8 +55,6 @@ const props = defineProps<{
   resolution: string
   /** Bumped by the page to read every chart again (refresh, auto-refresh). */
   refresh: number
-  /** Auto-refresh reads in the background: no "loading" in the status bar. */
-  background?: boolean
 }>()
 
 const key = computed(
@@ -69,7 +67,7 @@ const series = computed<MetricSeries[]>(() =>
 )
 let controller: AbortController | undefined
 
-function load(force: boolean, background = false) {
+function load(force: boolean) {
   controller?.abort()
   controller = new AbortController()
   const requestKey = key.value
@@ -83,19 +81,19 @@ function load(force: boolean, background = false) {
   ensure(
     requestKey,
     async (signal) => {
-      cacheSeries(requestKey, await api.metrics.tasks(query, { signal, background }))
+      cacheSeries(requestKey, await api.metrics.tasks(query, { signal }))
     },
     { signal: controller.signal, force },
   ).catch(() => {})
 }
-watch(key, () => load(false, false), { immediate: true })
+watch(key, () => load(false), { immediate: true })
 watch(
   () => props.refresh,
-  () => load(true, Boolean(props.background)),
+  () => load(true),
 )
 onUnmounted(() => controller?.abort())
 // Back to the tab or online: read again if stale.
-useAutoRefresh(({ force }) => load(force, !force))
+useAutoRefresh(({ force }) => load(force))
 
 /** Something to draw: points, or a read that found none. */
 const loaded = computed(() => state.value.status === 'success')
@@ -125,7 +123,7 @@ const start = computed(() => end.value - props.range * 1000)
     />
     <!-- loading and failures; a failed refresh warns under the chart still shown -->
     <div :class="{ 'flex h-[200px] items-center justify-center': !loaded }">
-      <LoadState :state="state" noun="metrics" :has-content="loaded" @retry="load(true, false)" />
+      <LoadState :state="state" noun="metrics" :has-content="loaded" @retry="load(true)" />
     </div>
   </section>
 </template>

@@ -55,7 +55,7 @@ export const filesApi = {
     fileId: number,
     start: number,
     end: number,
-    options: Pick<RequestOptions, 'signal' | 'background'> = {},
+    options: Pick<RequestOptions, 'signal'> = {},
   ): Promise<Uint8Array> {
     const controller = new AbortController()
     const abort = () => controller.abort()
@@ -65,7 +65,6 @@ export const filesApi = {
       const response = await httpClient.get<Response>(`/files/${fileId}/download`, {
         headers: { Range: `bytes=${start}-${end}` },
         signal: controller.signal,
-        background: options.background,
         responseType: 'response',
       })
       const range = /^bytes (\d+)-(\d+)\//.exec(response.headers.get('Content-Range') ?? '')
@@ -84,10 +83,7 @@ export const filesApi = {
   },
 
   /** One file in full: hashes, magic, data type. */
-  getFile(
-    fileId: number,
-    options?: Pick<RequestOptions, 'signal' | 'background'>,
-  ): Promise<FileDetail> {
+  getFile(fileId: number, options?: Pick<RequestOptions, 'signal'>): Promise<FileDetail> {
     return httpClient.get<FileDetail>(`/files/${fileId}`, options)
   },
 

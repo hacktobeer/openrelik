@@ -36,7 +36,6 @@ This directory houses reusable, stateful Vue composables. They encapsulate keybo
 | [`useDownload`](#usedownload)                   | Direct browser file downloads, staggered multi-file batches, and sign-out cleanup.                                |
 | [`useFolderActions`](#usefolderactions)         | Creates and renames folders on the server, with pending rows, in-flight saves and the last error.                 |
 | [`useDelayedFlag`](#usedelayedflag)             | Loading-indicator timing: shown after 200 ms, then kept at least 300 ms.                                          |
-| [`useNetworkActivity`](#usenetworkactivity)     | App-wide "loading…"/"saving…" from the API client's count of requests in flight.                                  |
 | [`useGroupStacks`](#usegroupstacks)             | Session memory of collapsed/expanded workflow graph task stacks and input file cards.                             |
 | [`usePanelWidth`](#usepanelwidth)               | Draggable, viewport-clamped, remembered width for resizable side panels.                                          |
 | [`useTaskReport`](#usetaskreport)               | Singleton modal state for viewing a task's inspection reports.                                                    |
@@ -163,10 +162,6 @@ Creates and renames folders on the server. Creates show as placeholder rows unti
 ### `useDelayedFlag`
 
 The timing for every loading indicator: on only after the work has taken 200 ms (fast responses never flash one), then visible for at least 300 ms (no blinking).
-
-### `useNetworkActivity`
-
-Subscribes to the API client's in-flight request count and exposes the status bar's `loading…` / `saving…` label. Background requests are not counted.
 
 ### `useRootPager`
 

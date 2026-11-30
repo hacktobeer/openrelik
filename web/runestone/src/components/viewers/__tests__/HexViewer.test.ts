@@ -151,7 +151,7 @@ describe('HexViewer', () => {
       10,
       0,
       19,
-      expect.objectContaining({ background: true }),
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
     )
 
     const gridText = wrapper.get('[role="grid"]').text()
