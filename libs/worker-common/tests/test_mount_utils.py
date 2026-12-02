@@ -1056,6 +1056,16 @@ class Utils(unittest.TestCase):
 
         self.assertEqual(bd._get_lvm_mount_targets(["/dev/loop0"]), [])
 
+    def test_NewDmName(self):
+        bd = mount_utils.BlockDevice("./test_data/image_lvm2.img")
+
+        first = bd._new_dm_name()
+        second = bd._new_dm_name()
+
+        self.assertTrue(first.startswith("openrelik-"))
+        self.assertNotEqual(first, second)
+        self.assertTrue(second.endswith("-2"))
+
     @patch("openrelik_worker_common.mount_utils.subprocess.run")
     def test_CreateDmDevice(self, mock_subprocess):
         mock_subprocess.return_value = subprocess.CompletedProcess(

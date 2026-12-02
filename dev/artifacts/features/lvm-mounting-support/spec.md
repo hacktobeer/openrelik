@@ -56,28 +56,28 @@ Implements idea.md (#40), following design.md.
 
 ## Tasks
 
-- [ ] T1: Add `NoFilesystemError` and change `_get_fstype()` to raise it only when
+- [x] T1: Add `NoFilesystemError` and change `_get_fstype()` to raise it only when
   `blkid` exits 2 for an existing device, in
   `libs/worker-common/openrelik_worker_common/mount_utils.py` (R4).
-- [ ] T2: Add the LVM helpers `_is_lvm2_member`, `_required_lvm_tools_available`,
+- [x] T2: Add the LVM helpers `_is_lvm2_member`, `_required_lvm_tools_available`,
   `_get_lvm_devices`, `_lvm_report` (`pvs`/`lvs` JSON with `--devices`, `--nohints`,
   `--units b`, `--nosuffix`), `_build_lvm_table`, and `_get_lvm_mount_targets` in
   `mount_utils.py` (R1, R2, R3, R6, R8, R11).
-- [ ] T3: Wire LVM detection into `_parse_partitions()` for the whole-disk and
+- [x] T3: Wire LVM detection into `_parse_partitions()` for the whole-disk and
   per-partition cases, collect all physical volumes in the image, and deduplicate
   logical volumes by `lv_uuid` (R1, R2, R3, R11).
-- [ ] T4: Create the per-instance read-only device-mapper devices with
+- [x] T4: Create the per-instance read-only device-mapper devices with
   `dmsetup create --readonly --addnodeoncreate`, track them, and remove them in
   `umount()` and in `setup()`'s failure path (R5, R6, R10).
-- [ ] T5: Add `lvm2` to the worker Dockerfiles that mount disk images:
+- [x] T5: Add `lvm2` to the worker Dockerfiles that mount disk images:
   `workers/analyzer-logs/Dockerfile`, `workers/containers/Dockerfile`,
   `workers/extraction/Dockerfile`, `workers/yara/Dockerfile` (R7).
-- [ ] T6: Add unit tests for the `pvs`/`lvs` report parsing, table construction,
+- [x] T6: Add unit tests for the `pvs`/`lvs` report parsing, table construction,
   unsupported segment types, missing physical volumes, and non-contiguous segments,
   with mocked JSON reports (R4, R8, R11).
-- [ ] T7: Add integration tests and synthetic LVM test images for whole-disk,
-  partition, QCOW2, unformatted logical volumes, concurrent mounts of one image, and
-  cleanup, in `libs/worker-common/tests/test_mount_utils.py` and
+- [x] T7: Add integration tests and synthetic LVM test images for whole-disk,
+  partition, striped, QCOW2, unformatted logical volumes, concurrent mounts of one
+  image, and cleanup, in `libs/worker-common/tests/test_mount_utils.py` and
   `libs/worker-common/test_data/` (R1, R2, R3, R6, R9, R10).
 
 ## Tests
@@ -85,7 +85,8 @@ Implements idea.md (#40), following design.md.
 - R1: `test_MountLVMWholeDiskExt4` and `test_MountLVMWholeDiskQcow2` map a whole-disk
   LVM image and assert the logical volume's files are reachable.
 - R2: `test_MountLVMPartitionExt4` maps a partition PV and asserts the logical
-  volume's files are reachable.
+  volume's files are reachable. `test_MountLVMStripedExt4` does the same for a
+  striped LV over two partition PVs.
 - R3: `test_MountLVM2MemberUnformattedLV` and
   `test_GetLvmMountTargetsIgnoresUnformattedLogicalVolume` assert an unformatted LV is
   skipped without error.
@@ -94,21 +95,26 @@ Implements idea.md (#40), following design.md.
   distinction.
 - R5 and R6: `test_BuildLvmTableLinear`, `test_BuildLvmTableStriped`, and
   `test_BuildLvmTableMultiSegment` assert the generated tables include `pe_start` and
-  the correct per-instance names; the mount tests assert read-only options and no
-  `vgchange` calls.
-- R8: `test_LvmReportError`, `test_CreateDmDeviceError`, and
+  the correct per-instance names. `test_CreateDmDevice` asserts the read-only
+  `dmsetup` command, and the integration mount tests assert the files are readable
+  read-only.
+- R8: `test_LvmReportError`, `test_LvmReportInvalidJson`, `test_CreateDmDeviceError`,
+  `test_RemoveDmDevicesError`, and
   `test_GetLvmMountTargetsPropagatesUnexpectedErrors` assert error propagation.
 - R9: `test_ConcurrentMountSameImage` starts two `BlockDevice` instances on one image
-  (separate processes and loops) and asserts distinct device-mapper names and
-  identical readable contents.
-- R10: `test_UmountRemovesDmDevices` and the setup-failure test assert the mappings
-  are gone before the block device is detached, and the EWF cleanup path still runs.
-- R11: `test_BuildLvmTableSkipsThin`, `test_BuildLvmTableSkipsMissingPv`, and
-  `test_BuildLvmTableSkipsNonContiguous` assert unsupported layouts produce no mount
+  with separate loop devices and asserts distinct device-mapper names and identical
+  readable contents.
+- R10: `test_RemoveDmDevices`, `test_SetupFailureRemovesDmDevices`, and the
+  integration tests' `umount()` assertions cover mapping cleanup before the block
+  device is detached.
+- R11: `test_BuildLvmTableSkipsUnsupportedSegtype`, `test_BuildLvmTableSkipsMissingPv`,
+  `test_BuildLvmTableSkipsNonContiguous`, `test_BuildLvmTableSkipsExtentMismatch`, and
+  `test_BuildLvmTableSkipsShortCoverage` assert unsupported layouts produce no mount
   target and a warning.
-- `test_IsLvm2Member`, `test_RequiredLvmToolsAvailable_*`,
-  `test_GetLvmDevices`, and `test_ParsePartitionsSkipsLvmProbeForSmallPartitions`
-  cover the helpers.
+- `test_IsLvm2Member`, `test_RequiredLvmToolsAvailable_*`, `test_LvmReport`,
+  `test_ParsePeRanges`, `test_NewDmName`, `test_GetLvmDevicesWholeDisk`,
+  `test_GetLvmDevicesPartitions`, and
+  `test_ParsePartitionsSkipsLvmProbeForSmallPartitions` cover the helpers.
 
 ## Rollout
 
@@ -116,6 +122,5 @@ Worker images that mount disk images are rebuilt with the `lvm2` package; no
 database migration or server configuration change. The `BlockDevice` docstring notes
 the `lvm2` requirement for the container.
 
-`code/lvm-mounting-support` currently implements volume group activation. That
-branch must be reworked to this spec before it is merged; the activation helpers and
-their tests are replaced by the mapping path above.
+This spec is implemented on `code/lvm-mounting-support`. The activation helpers from
+the earlier draft are replaced by the mapping path above.
