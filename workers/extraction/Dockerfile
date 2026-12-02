@@ -17,6 +17,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     sudo \
     qemu-utils \
     ntfs-3g \
+    lvm2 \
   && rm -rf /var/lib/apt/lists/*
 
 # Choose which Plaso version to use, default is stable

@@ -29,6 +29,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     fdisk \
     qemu-utils \
     ntfs-3g \
+    lvm2 \
   && rm -rf /var/lib/apt/lists/*
 
 # Install container-explorer built from source

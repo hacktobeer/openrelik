@@ -12,12 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from __future__ import annotations
+
 import glob
 import json
 import logging
 import os
 import pathlib
-import redis
+import re
 import shutil
 import socket
 import subprocess
@@ -29,8 +31,21 @@ import weakref
 from redis.exceptions import LockError, RedisError
 from uuid import uuid4
 
+import redis
+
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+
+class NoFilesystemError(RuntimeError):
+    """Raised when a device exists but has no detectable filesystem signature.
+
+    blkid exits with code 2 both for devices without a filesystem signature (e.g.
+    an unformatted logical volume) and for devices that do not exist. This
+    exception is raised for the former case only, so that callers can treat an
+    unformatted device as "nothing to mount" while genuine blkid errors and
+    missing devices still surface as a plain RuntimeError.
+    """
 
 
 class BlockDevice:
@@ -40,6 +55,7 @@ class BlockDevice:
     * to be privileged (due to mounting)
     * needs access to /dev/loop* and /dev/nbd* devices
     * sudo, fdisk, qemu-utils and ntfs-3g packages installed (debian)
+    * the lvm2 package (pvs, lvs and dmsetup) installed to mount LVM images
 
     Usage:
         ```
@@ -80,6 +96,9 @@ class BlockDevice:
         self.blkdeviceinfo = None
         self.partitions = []
         self.mountpoints = []
+        self.dm_devices: list[str] = []
+        self._dm_prefix = f"openrelik-{uuid4().hex[:12]}"
+        self._dm_index = 0
         self.mountroot = "/mnt"
         self.max_mountpath_size = max_mountpath_size
         self.supported_fstypes = [
@@ -201,6 +220,12 @@ class BlockDevice:
             # Parse partition information
             self.partitions = self._parse_partitions()
         except Exception:
+            try:
+                self._remove_dm_devices()
+            except RuntimeError as cleanup_error:
+                logger.error(
+                    f"Error removing device-mapper devices after setup failure: {cleanup_error}"
+                )
             if self.blkdevice:
                 try:
                     self._detach_device()
@@ -534,8 +559,11 @@ class BlockDevice:
     def _parse_partitions(self) -> list:
         """Parse partition information from block device details.
 
+        Logical volumes on LVM physical volumes are mapped to device-mapper
+        devices and returned alongside ordinary partitions.
+
         Returns:
-            list[str]: a list of partitions
+            list[str]: a list of partitions and mapped logical volume devices
         """
         partitions = []
         if "blockdevices" not in self.blkdeviceinfo:
@@ -544,31 +572,67 @@ class BlockDevice:
             logger.warning("_parse_partitions: blkdeviceinfo.blockdevices had 0 length")
             return partitions
         bd = self.blkdeviceinfo.get("blockdevices")[0]
-        if "children" not in bd:
-            # No partitions on this disk.
-            return partitions
-        for children in bd.get("children"):
-            partition = f"/dev/{children['name']}"
-            if self._is_important_partition(children):
+        children = bd.get("children") or []
+
+        lvm_devices = self._get_lvm_devices(children)
+        for child in children:
+            partition = f"/dev/{child['name']}"
+            if partition in lvm_devices:
+                continue
+            if self._is_important_partition(child):
                 partitions.append(partition)
 
+        if lvm_devices:
+            partitions.extend(self._get_lvm_mount_targets(lvm_devices))
+
         return partitions
+
+    def _get_lvm_devices(self, children: list | None = None) -> list[str]:
+        """Return the LVM physical volume devices on the mapped image.
+
+        A physical volume can be the whole disk or a partition. Partitions
+        smaller than min_partition_size are not probed, matching the existing
+        partition filter.
+
+        Args:
+            children (list | None): lsblk children of the mapped block device.
+
+        Returns:
+            list[str]: device paths of the image's LVM physical volumes.
+        """
+        bd = self.blkdeviceinfo.get("blockdevices", [{}])[0]
+        if children is None:
+            children = bd.get("children") or []
+
+        if not children:
+            # No partition table. The whole disk may be an LVM physical volume.
+            if self._is_lvm2_member(self.blkdevice):
+                return [self.blkdevice]
+            return []
+
+        devices = []
+        for child in children:
+            if child.get("size", 0) < self.min_partition_size:
+                continue
+            partition = f"/dev/{child['name']}"
+            if self._is_lvm2_member(partition):
+                devices.append(partition)
+
+        return devices
 
     def _is_supported_fs(self, devname: str):
         """Returns True if the path points to a block device that contains a filesystem of supported type.
 
         Args:
             devname (str): block device or partitions device name.
-            
+
         Returns:
             boolean: True if the fstype is supported
 
         """
         fs_type = self._get_fstype(devname)
         if fs_type == "":
-            logger.warning(
-                f"Ignoring partition {devname} as fs type not available!"
-            )
+            logger.warning(f"Ignoring partition {devname} as fs type not available!")
             return False
 
         if fs_type not in self.supported_fstypes:
@@ -596,10 +660,7 @@ class BlockDevice:
             )
             return False
 
-        if not self._is_supported_fs(f"/dev/{partition['name']}"):
-            return False
-
-        return True
+        return self._is_supported_fs(f"/dev/{partition['name']}")
 
     def _get_fstype(self, devname: str):
         """Analyses the file system type of a block device or partition.
@@ -611,6 +672,7 @@ class BlockDevice:
             str: The filesystem type.
 
         Raises:
+          NoFilesystemError: If the device exists but has no filesystem signature.
           RuntimeError: If there was an error running blkid.
         """
         blkid_command = ["sudo", "blkid", "-s", "TYPE", "-o", "value", f"{devname}"]
@@ -620,13 +682,433 @@ class BlockDevice:
         )
         if process.returncode == 0:
             return process.stdout.strip()
-        else:
+
+        # blkid exits with code 2 for devices without a filesystem signature, but
+        # also for devices that do not exist. Only treat the device as unformatted
+        # when the device node is actually present.
+        if process.returncode == 2 and os.path.exists(devname):
+            logger.warning(f"No filesystem found on {devname}")
+            raise NoFilesystemError(f"No filesystem found on {devname}")
+
+        logger.error(
+            f"Error running blkid on {devname}: {process.stderr} {process.stdout}"
+        )
+        raise RuntimeError(
+            f"Error running blkid on {devname}: {process.stderr} {process.stdout}"
+        )
+
+    def _is_lvm2_member(self, devname: str) -> bool:
+        """Check if a block device is an LVM physical volume.
+
+        Args:
+            devname (str): block device or partition device name.
+
+        Returns:
+            bool: True if the device is an LVM2 physical volume.
+        """
+        try:
+            return self._get_fstype(devname) == "LVM2_member"
+        except NoFilesystemError:
+            # A device without a filesystem signature is not an LVM member.
+            return False
+
+    def _required_lvm_tools_available(self) -> bool:
+        """Check if the required LVM cli tools are available.
+
+        The tools can be installed on Debian by installing the lvm2 package.
+
+        Returns:
+            bool: True if all required LVM tools are available.
+
+        Raises:
+            RuntimeError: If one or more required LVM tools are missing.
+        """
+        tools = ["pvs", "lvs", "dmsetup"]
+        missing_tools = [tool for tool in tools if not shutil.which(tool)]
+
+        if missing_tools:
+            raise RuntimeError(
+                f"Missing required LVM tools: {' '.join(missing_tools)}. Make sure the lvm2 package is installed!"
+            )
+
+        return True
+
+    def _lvm_report(
+        self, tool: str, fields: list[str], devices: list[str], segments: bool = False
+    ) -> list[dict]:
+        """Run a read-only LVM report scoped to the given devices.
+
+        Args:
+            tool (str): LVM reporting tool, "pvs" or "lvs".
+            fields (list[str]): report fields to return.
+            devices (list[str]): physical volume devices to expose to the tool.
+            segments (bool): add --segments to an lvs report.
+
+        Returns:
+            list[dict]: report rows.
+
+        Raises:
+            RuntimeError: If the command failed or its JSON could not be parsed.
+        """
+        command = ["sudo", tool]
+        if segments:
+            command.append("--segments")
+        command.extend(
+            [
+                "--noheadings",
+                "--units",
+                "b",
+                "--nosuffix",
+                "--reportformat",
+                "json",
+                "--nohints",
+                "--devices",
+                ",".join(devices),
+                "-o",
+                ",".join(fields),
+            ]
+        )
+
+        process = subprocess.run(command, capture_output=True, check=False, text=True)
+        if process.returncode != 0:
             logger.error(
-                f"Error running blkid on {devname}: {process.stderr} {process.stdout}"
+                f"Error running {tool} on {','.join(devices)}: {process.stderr} {process.stdout}"
             )
             raise RuntimeError(
-                f"Error running blkid on {devname}: {process.stderr} {process.stdout}"
+                f"Error running {tool} on {','.join(devices)}: {process.stderr} {process.stdout}"
             )
+
+        try:
+            report = json.loads(process.stdout)
+        except json.JSONDecodeError as error:
+            logger.error(f"Error parsing {tool} JSON output: {process.stdout}")
+            raise RuntimeError(
+                f"Error parsing {tool} JSON output: {process.stdout}: {error}"
+            )
+
+        rows = []
+        for section in report.get("report", []):
+            for value in section.values():
+                if isinstance(value, list):
+                    rows.extend(value)
+        return rows
+
+    @staticmethod
+    def _parse_pe_ranges(value: str) -> list[tuple[str, int, int]]:
+        """Parse seg_pe_ranges output into (device, first_pe, last_pe) tuples."""
+        return [
+            (match.group(1), int(match.group(2)), int(match.group(3)))
+            for match in re.finditer(r"([^,\s]+):(\d+)-(\d+)", value or "")
+        ]
+
+    def _build_lvm_table(
+        self, lv: dict, segments: list[dict], pv_info: dict[str, dict]
+    ) -> str | None:
+        """Build a device-mapper table for a linear or striped LV.
+
+        Args:
+            lv (dict): logical volume report row.
+            segments (list[dict]): segment report rows for the logical volume.
+            pv_info (dict[str, dict]): physical volume rows keyed by device path.
+
+        Returns:
+            str | None: the table, or None when the LV cannot be mapped safely.
+        """
+        lv_name = lv.get("lv_name", "unknown")
+        try:
+            lv_size = int(lv["lv_size"])
+            extent_size = int(segments[0]["vg_extent_size"])
+        except (KeyError, IndexError, ValueError):
+            logger.warning(f"Ignoring logical volume {lv_name}: incomplete LV metadata")
+            return None
+
+        ordered = sorted(
+            segments, key=lambda segment: int(segment.get("seg_start", -1))
+        )
+        table = []
+        expected_start = 0
+        for segment in ordered:
+            segtype = segment.get("segtype")
+            try:
+                seg_start = int(segment["seg_start"])
+                seg_size = int(segment["seg_size"])
+                stripe_size = int(segment.get("stripe_size", 0))
+            except (KeyError, ValueError):
+                logger.warning(
+                    f"Ignoring logical volume {lv_name}: incomplete segment metadata"
+                )
+                return None
+
+            if seg_start != expected_start:
+                logger.warning(
+                    f"Ignoring logical volume {lv_name}: segments are not contiguous"
+                )
+                return None
+
+            ranges = self._parse_pe_ranges(segment.get("seg_pe_ranges", ""))
+            if not ranges:
+                logger.warning(
+                    f"Ignoring logical volume {lv_name}: no physical extents reported"
+                )
+                return None
+
+            if segtype == "linear":
+                if len(ranges) != 1:
+                    logger.warning(
+                        f"Ignoring logical volume {lv_name}: linear segment has "
+                        f"{len(ranges)} physical extent ranges"
+                    )
+                    return None
+                device, first_pe, last_pe = ranges[0]
+                pv = pv_info.get(device)
+                if pv is None:
+                    logger.warning(
+                        f"Ignoring logical volume {lv_name}: physical volume {device} "
+                        "is not part of this image"
+                    )
+                    return None
+                if (last_pe - first_pe + 1) * extent_size != seg_size:
+                    logger.warning(
+                        f"Ignoring logical volume {lv_name}: extent range does not "
+                        "match the segment size"
+                    )
+                    return None
+                offset = int(pv["pe_start"]) + first_pe * extent_size
+                if offset % 512 or seg_start % 512 or seg_size % 512:
+                    logger.warning(
+                        f"Ignoring logical volume {lv_name}: segment is not sector aligned"
+                    )
+                    return None
+                table.append(
+                    f"{seg_start // 512} {seg_size // 512} linear {device} {offset // 512}"
+                )
+            elif segtype == "striped":
+                stripe_count = len(ranges)
+                if not stripe_size or stripe_size % 512:
+                    logger.warning(
+                        f"Ignoring logical volume {lv_name}: invalid stripe size"
+                    )
+                    return None
+                if seg_size % stripe_count:
+                    logger.warning(
+                        f"Ignoring logical volume {lv_name}: segment size is not "
+                        "divisible by the stripe count"
+                    )
+                    return None
+                area_size = seg_size // stripe_count
+                entries = []
+                for device, first_pe, last_pe in ranges:
+                    pv = pv_info.get(device)
+                    if pv is None:
+                        logger.warning(
+                            f"Ignoring logical volume {lv_name}: physical volume "
+                            f"{device} is not part of this image"
+                        )
+                        return None
+                    if (last_pe - first_pe + 1) * extent_size != area_size:
+                        logger.warning(
+                            f"Ignoring logical volume {lv_name}: extent range does "
+                            "not match the stripe area size"
+                        )
+                        return None
+                    offset = int(pv["pe_start"]) + first_pe * extent_size
+                    if offset % 512 or area_size % 512:
+                        logger.warning(
+                            f"Ignoring logical volume {lv_name}: stripe is not "
+                            "sector aligned"
+                        )
+                        return None
+                    entries.append(f"{device} {offset // 512}")
+                table.append(
+                    f"{seg_start // 512} {seg_size // 512} striped {stripe_count} "
+                    f"{stripe_size // 512} {' '.join(entries)}"
+                )
+            else:
+                logger.warning(
+                    f"Ignoring logical volume {lv_name}: segment type {segtype} is "
+                    "not supported"
+                )
+                return None
+
+            expected_start += seg_size
+
+        if expected_start != lv_size:
+            logger.warning(
+                f"Ignoring logical volume {lv_name}: segments do not cover the LV size"
+            )
+            return None
+
+        return "\n".join(table)
+
+    def _new_dm_name(self) -> str:
+        """Return a unique device-mapper name for this instance."""
+        self._dm_index += 1
+        return f"{self._dm_prefix}-{self._dm_index}"
+
+    def _create_dm_device(self, name: str, table: str) -> None:
+        """Create a read-only device-mapper device.
+
+        Args:
+            name (str): device-mapper name.
+            table (str): device-mapper table.
+
+        Raises:
+            RuntimeError: If dmsetup failed.
+        """
+        command = [
+            "sudo",
+            "dmsetup",
+            "create",
+            "--readonly",
+            "--addnodeoncreate",
+            name,
+            "--table",
+            table,
+        ]
+        process = subprocess.run(command, capture_output=True, check=False, text=True)
+        if process.returncode != 0:
+            logger.error(
+                f"Error creating device-mapper device {name}: {process.stderr} {process.stdout}"
+            )
+            raise RuntimeError(
+                f"Error creating device-mapper device {name}: {process.stderr} {process.stdout}"
+            )
+
+        self.dm_devices.append(name)
+        logger.info(f"Created device-mapper device {name}")
+
+    def _remove_dm_device(self, name: str) -> None:
+        """Remove a device-mapper device created by this instance.
+
+        Args:
+            name (str): device-mapper name.
+
+        Raises:
+            RuntimeError: If dmsetup failed.
+        """
+        command = ["sudo", "dmsetup", "remove", "--retry", name]
+        process = subprocess.run(command, capture_output=True, check=False, text=True)
+        if process.returncode != 0:
+            logger.error(
+                f"Error removing device-mapper device {name}: {process.stderr} {process.stdout}"
+            )
+            raise RuntimeError(
+                f"Error removing device-mapper device {name}: {process.stderr} {process.stdout}"
+            )
+
+        if name in self.dm_devices:
+            self.dm_devices.remove(name)
+        logger.info(f"Removed device-mapper device {name}")
+
+    def _remove_dm_devices(self) -> None:
+        """Remove all device-mapper devices created by this instance.
+
+        All devices are attempted, so one failure does not leave the rest.
+        A device is only removed from the tracked list once it is gone.
+
+        Raises:
+            RuntimeError: If one or more devices could not be removed.
+        """
+        errors = []
+        for name in reversed(self.dm_devices.copy()):
+            try:
+                self._remove_dm_device(name)
+            except RuntimeError as error:
+                errors.append(str(error))
+
+        if errors:
+            raise RuntimeError("; ".join(errors))
+
+    def _get_lvm_mount_targets(self, devices: list[str]) -> list[str]:
+        """Map the supported logical volumes on the given physical volumes.
+
+        The LVM commands are scoped to the image's own devices, so duplicate
+        physical volumes on another container's loop device are invisible and
+        no volume group is activated. Logical volumes without a filesystem, or
+        with a layout that cannot be mapped safely, are skipped.
+
+        Args:
+            devices (list[str]): LVM physical volume devices of this image.
+
+        Returns:
+            list[str]: device-mapper device paths with a supported filesystem.
+
+        Raises:
+            RuntimeError: If the LVM tools are missing or an LVM or dmsetup
+                command failed.
+        """
+        self._required_lvm_tools_available()
+
+        pv_rows = self._lvm_report(
+            "pvs",
+            ["pv_name", "pv_uuid", "vg_name", "vg_uuid", "pe_start", "pv_size"],
+            devices,
+        )
+        if not pv_rows:
+            logger.warning(f"No LVM physical volume metadata found on {devices}")
+            return []
+        pv_info = {row["pv_name"]: row for row in pv_rows}
+
+        seg_rows = self._lvm_report(
+            "lvs",
+            [
+                "lv_name",
+                "lv_uuid",
+                "vg_name",
+                "vg_uuid",
+                "lv_size",
+                "vg_extent_size",
+                "segtype",
+                "seg_start",
+                "seg_size",
+                "seg_pe_ranges",
+                "stripe_size",
+            ],
+            devices,
+            segments=True,
+        )
+        if not seg_rows:
+            logger.warning(f"No LVM logical volume metadata found on {devices}")
+            return []
+
+        grouped: dict[tuple[str, str], list[dict]] = {}
+        for row in seg_rows:
+            key = (row.get("vg_uuid", ""), row.get("lv_uuid", ""))
+            grouped.setdefault(key, []).append(row)
+
+        mount_targets = []
+        try:
+            for (vg_uuid, lv_uuid), segments in grouped.items():
+                lv = segments[0]
+                table = self._build_lvm_table(lv, segments, pv_info)
+                if not table:
+                    continue
+
+                name = self._new_dm_name()
+                self._create_dm_device(name, table)
+                path = f"/dev/mapper/{name}"
+                try:
+                    if self._is_supported_fs(path):
+                        mount_targets.append(path)
+                        logger.info(
+                            f"Mapped logical volume {vg_uuid}/{lv_uuid} to {path}"
+                        )
+                    else:
+                        self._remove_dm_device(name)
+                except NoFilesystemError as error:
+                    # Unformatted logical volumes are expected and nothing to mount.
+                    logger.warning(f"Ignoring logical volume {path}: {error}")
+                    self._remove_dm_device(name)
+        except Exception:
+            try:
+                self._remove_dm_devices()
+            except RuntimeError as cleanup_error:
+                logger.error(
+                    f"Error removing device-mapper devices after LVM mapping failure: {cleanup_error}"
+                )
+            raise
+
+        return mount_targets
 
     def _select_partitions_to_mount(self, partition_name: str = "") -> list:
         """Select partitions to mount.
@@ -788,16 +1270,20 @@ class BlockDevice:
         """Unmounts all mounted file systems and detaches the block device.
 
         This method first attempts to unmount all file systems that were previously
-        mounted by the `mount()` method. After successfully unmounting, it detaches
-        the underlying block device (loop or NBD). If a Redis lock was acquired
-        for an NBD device, this lock is also released.
+        mounted by the `mount()` method. After successfully unmounting, it removes
+        the device-mapper devices it created and then detaches the underlying block
+        device (loop or NBD). The mappings must be removed first, otherwise the loop
+        or NBD device stays busy. If a Redis lock was acquired for an NBD device,
+        this lock is also released.
 
         Raises:
-            RuntimeError: If unmounting any of the mount points fails, or if
-                          detaching the block device fails.
+            RuntimeError: If unmounting any of the mount points fails, if removing
+                          a device-mapper device fails, or if detaching the block
+                          device fails.
         """
         try:
             self._umount_all()
+            self._remove_dm_devices()
             if self.blkdevice:
                 self._detach_device()
             if self.ewf_mount_path:

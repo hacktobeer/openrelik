@@ -13,6 +13,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     fdisk \
     qemu-utils \
     ntfs-3g \
+    lvm2 \
     # Add your dependencies here
     && rm -rf /var/lib/apt/lists/*
 

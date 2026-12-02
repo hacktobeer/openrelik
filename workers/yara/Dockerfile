@@ -15,6 +15,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ntfs-3g \
     ewf-tools \
     btrfs-progs \
+    lvm2 \
     && rm -rf /var/lib/apt/lists/*
 
 # Configure debugging
