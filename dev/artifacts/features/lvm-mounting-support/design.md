@@ -197,10 +197,10 @@ built from LVM's own metadata (thin) or writable metadata and normal LVM activat
 
 ### Spec impact
 
-`spec.md` on main was written for the activation approach. R6 (activate and deactivate
-volume groups), T2 (activation helpers), and T4 (deactivate in `umount()`) describe
-behaviour this design removes. They need a revision in a separate spec PR after this
-design is approved. The tasks currently ticked on main do not reflect this design.
+`spec.md` on main was written for the activation approach. This branch revises it for
+read-only metadata queries and per-instance device-mapper mappings. R6, T2, and T4
+change from activation and deactivation to mapping and removal. The tasks are unticked
+because `code/lvm-mounting-support` still implements the activation approach.
 
 ## Alternatives considered
 
