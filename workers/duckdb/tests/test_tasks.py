@@ -1,12 +1,440 @@
-"""Tests tasks."""
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#    https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
-# Note: Use pytest for writing tests!
+import base64
+import gzip
+import json
+from unittest import mock
+
+import duckdb
 import pytest
+from openrelik_worker_common.task_utils import create_task_result
 
-# from src.tasks import command
+from src import tasks
+from src.app import celery
 
-def test_task_command():
-    """Test command task."""
 
-    ret = "some dummy return value"
-    assert isinstance(ret,str)
+def _decode_task_result(encoded: str) -> dict:
+    return json.loads(base64.b64decode(encoded.encode("utf-8")).decode("utf-8"))
+
+
+def test_task_metadata_and_registration():
+    """Task name, metadata, and Celery registration match worker conventions."""
+    assert tasks.TASK_NAME == "openrelik-worker-duckdb.tasks.jsonl_to_parquet"
+    assert tasks.TASK_NAME in celery.tasks
+    assert tasks.TASK_METADATA["compatible_inputs"] == tasks.COMPATIBLE_INPUTS
+    config_names = [item["name"] for item in tasks.TASK_METADATA["task_config"]]
+    assert config_names == ["compression", "ignore_errors"]
+
+
+@pytest.mark.parametrize(
+    "input_name,expected",
+    [
+        ("events.jsonl", "events"),
+        ("events.JSONL", "events"),
+        ("artifact_disk.dd.plaso.json_line", "artifact_disk.dd.plaso"),
+        ("artifact_disk.dd.plaso.json_line.gz", "artifact_disk.dd.plaso"),
+        ("events.ndjson", "events"),
+        ("events.jsonl.gz", "events"),
+        ("events.ndjson.gz", "events"),
+        ("logs.2026-01.jsonl", "logs.2026-01"),
+        ("events.log", "events.log"),
+        (".jsonl", None),
+        (None, None),
+        ("", None),
+    ],
+)
+def test_output_display_name(input_name, expected):
+    """Strip known JSONL suffixes while preserving unrelated dots and names."""
+    assert tasks._output_display_name(input_name) == expected
+
+
+@mock.patch("src.tasks.telemetry")
+def test_jsonl_to_parquet_success(mock_telemetry, tmp_path):
+    """Convert heterogeneous JSONL with nested fields and verify Parquet output."""
+    input_file = tmp_path / "events.jsonl"
+    input_file.write_text(
+        '{"id": 1, "message": "login", "meta": {"user": "alice"}}\n'
+        '{"id": 2, "message": "logout", "extra": true}\n',
+        encoding="utf-8",
+    )
+    output_dir = tmp_path / "out"
+    output_dir.mkdir()
+
+    with mock.patch.object(tasks.jsonl_to_parquet, "send_event") as mock_send_event:
+        encoded = tasks.jsonl_to_parquet.run(
+            input_files=[
+                {
+                    "id": 42,
+                    "path": str(input_file),
+                    "display_name": "events.jsonl",
+                    "data_type": "plaso:psort:jsonl",
+                }
+            ],
+            output_path=str(output_dir),
+            workflow_id="wf-1",
+        )
+
+    result = _decode_task_result(encoded)
+    assert result["workflow_id"] == "wf-1"
+    assert result["meta"] == {"compression": "zstd", "converted_files": 1}
+    assert len(result["output_files"]) == 1
+
+    out_meta = result["output_files"][0]
+    assert out_meta["display_name"] == "events.parquet"
+    assert out_meta["extension"] == ".parquet"
+    assert out_meta["data_type"] == "openrelik:worker:duckdb:parquet"
+    assert out_meta["source_file_id"] == 42
+
+    with duckdb.connect() as conn:
+        rel = conn.read_parquet(out_meta["path"])
+        assert set(rel.columns) == {"id", "message", "meta", "extra"}
+        rows = conn.execute(
+            "SELECT id, message, meta, extra FROM read_parquet(?) ORDER BY id",
+            [out_meta["path"]],
+        ).fetchall()
+        assert rows == [
+            (1, "login", {"user": "alice"}, None),
+            (2, "logout", None, True),
+        ]
+
+    mock_send_event.assert_called_once_with(
+        "task-progress", data={"processed_files": 1, "total_files": 1}
+    )
+    assert mock_telemetry.add_attribute_to_current_span.call_count == 3
+
+
+@mock.patch("src.tasks.telemetry")
+def test_jsonl_to_parquet_preserves_late_appearing_columns(mock_telemetry, tmp_path):
+    """Columns appearing past DuckDB's default 20,480-row sample are preserved."""
+    input_file = tmp_path / "large.jsonl"
+    with open(input_file, "w", encoding="utf-8") as fh:
+        for i in range(21000):
+            if i == 20900:
+                fh.write(f'{{"row_id": {i}, "late_field": "evidence"}}\n')
+            else:
+                fh.write(f'{{"row_id": {i}}}\n')
+
+    output_dir = tmp_path / "out"
+    output_dir.mkdir()
+
+    with mock.patch.object(tasks.jsonl_to_parquet, "send_event"):
+        encoded = tasks.jsonl_to_parquet.run(
+            input_files=[{"path": str(input_file), "display_name": "large.jsonl"}],
+            output_path=str(output_dir),
+            workflow_id="wf-late",
+        )
+
+    out_path = _decode_task_result(encoded)["output_files"][0]["path"]
+    with duckdb.connect() as conn:
+        rel = conn.read_parquet(out_path)
+        assert "late_field" in rel.columns
+        found = conn.execute(
+            "SELECT row_id, late_field FROM read_parquet(?) WHERE late_field IS NOT NULL",
+            [out_path],
+        ).fetchall()
+        assert found == [(20900, "evidence")]
+
+
+@mock.patch("src.tasks.telemetry")
+def test_jsonl_to_parquet_gzipped_input(mock_telemetry, tmp_path):
+    """Convert gzip-compressed JSONL files transparently."""
+    input_file = tmp_path / "compressed.jsonl.gz"
+    with gzip.open(input_file, "wt", encoding="utf-8") as fh:
+        fh.write('{"k": "v1"}\n{"k": "v2"}\n')
+    output_dir = tmp_path / "out"
+    output_dir.mkdir()
+
+    with mock.patch.object(tasks.jsonl_to_parquet, "send_event"):
+        encoded = tasks.jsonl_to_parquet.run(
+            input_files=[{"path": str(input_file), "display_name": "compressed.jsonl.gz"}],
+            output_path=str(output_dir),
+            workflow_id="wf-gz",
+        )
+
+    out_meta = _decode_task_result(encoded)["output_files"][0]
+    assert out_meta["display_name"] == "compressed.parquet"
+    with duckdb.connect() as conn:
+        rows = conn.read_parquet(out_meta["path"]).fetchall()
+        assert rows == [("v1",), ("v2",)]
+
+
+@pytest.mark.parametrize("compression", tasks.VALID_COMPRESSIONS)
+@mock.patch("src.tasks.telemetry")
+def test_jsonl_to_parquet_compression_options(mock_telemetry, tmp_path, compression):
+    """Each supported compression codec produces a readable Parquet file."""
+    input_file = tmp_path / "sample.jsonl"
+    input_file.write_text('{"value": 123}\n', encoding="utf-8")
+    output_dir = tmp_path / "out"
+    output_dir.mkdir()
+
+    with mock.patch.object(tasks.jsonl_to_parquet, "send_event"):
+        encoded = tasks.jsonl_to_parquet.run(
+            input_files=[{"path": str(input_file), "display_name": "sample.jsonl"}],
+            output_path=str(output_dir),
+            workflow_id="wf-comp",
+            task_config={"compression": compression},
+        )
+
+    result = _decode_task_result(encoded)
+    assert result["meta"]["compression"] == compression
+    out_path = result["output_files"][0]["path"]
+    with duckdb.connect() as conn:
+        assert conn.read_parquet(out_path).fetchall() == [(123,)]
+        codecs = {
+            row[0].lower()
+            for row in conn.execute(
+                "SELECT compression FROM parquet_metadata(?)", [out_path]
+            ).fetchall()
+        }
+        assert codecs == {compression}
+
+
+@mock.patch("src.tasks.telemetry")
+def test_jsonl_to_parquet_invalid_compression(mock_telemetry, tmp_path):
+    """Reject unsupported compression codecs."""
+    input_file = tmp_path / "sample.jsonl"
+    input_file.write_text('{"a": 1}\n', encoding="utf-8")
+
+    with pytest.raises(ValueError, match="Unsupported Parquet compression 'lzma'"):
+        tasks.jsonl_to_parquet.run(
+            input_files=[{"path": str(input_file), "display_name": "sample.jsonl"}],
+            output_path=str(tmp_path),
+            workflow_id="wf-bad-comp",
+            task_config={"compression": "lzma"},
+        )
+
+
+@mock.patch("src.tasks.telemetry")
+def test_jsonl_to_parquet_malformed_fails_and_cleans_up(mock_telemetry, tmp_path):
+    """Malformed JSON fails by default and removes any partial output file."""
+    input_file = tmp_path / "malformed.jsonl"
+    input_file.write_text('{"a": 1}\nnot valid json\n{"a": 2}\n', encoding="utf-8")
+    output_dir = tmp_path / "out"
+    output_dir.mkdir()
+
+    with pytest.raises(duckdb.InvalidInputException):
+        tasks.jsonl_to_parquet.run(
+            input_files=[{"path": str(input_file), "display_name": "malformed.jsonl"}],
+            output_path=str(output_dir),
+            workflow_id="wf-bad",
+        )
+
+    assert list(output_dir.iterdir()) == []
+
+
+@mock.patch("src.tasks.telemetry")
+def test_jsonl_to_parquet_multi_file_failure_cleans_up_earlier_outputs(
+    mock_telemetry, tmp_path
+):
+    """A failure on a later file removes Parquet files already written in the batch."""
+    valid_file = tmp_path / "valid.jsonl"
+    valid_file.write_text('{"a": 1}\n', encoding="utf-8")
+    malformed_file = tmp_path / "malformed.jsonl"
+    malformed_file.write_text('{"a": 1}\nnot valid json\n', encoding="utf-8")
+    output_dir = tmp_path / "out"
+    output_dir.mkdir()
+
+    with mock.patch.object(tasks.jsonl_to_parquet, "send_event"):
+        with pytest.raises(duckdb.InvalidInputException):
+            tasks.jsonl_to_parquet.run(
+                input_files=[
+                    {"path": str(valid_file), "display_name": "valid.jsonl"},
+                    {"path": str(malformed_file), "display_name": "malformed.jsonl"},
+                ],
+                output_path=str(output_dir),
+                workflow_id="wf-multi-fail",
+            )
+
+    assert list(output_dir.iterdir()) == []
+
+
+@mock.patch("src.tasks.telemetry")
+def test_jsonl_to_parquet_cleanup_on_write_failure(mock_telemetry, tmp_path):
+    """If an error happens after the output file exists, the partial file is deleted."""
+    input_file = tmp_path / "sample.jsonl"
+    input_file.write_text('{"a": 1}\n', encoding="utf-8")
+    output_dir = tmp_path / "out"
+    output_dir.mkdir()
+
+    def _fail_after_creating(input_path, output_path, **kwargs):
+        with open(output_path, "wb") as fh:
+            fh.write(b"partial")
+        raise RuntimeError("simulated write failure")
+
+    with mock.patch("src.tasks._convert_jsonl_to_parquet", side_effect=_fail_after_creating):
+        with pytest.raises(RuntimeError, match="simulated write failure"):
+            tasks.jsonl_to_parquet.run(
+                input_files=[{"path": str(input_file), "display_name": "sample.jsonl"}],
+                output_path=str(output_dir),
+                workflow_id="wf-cleanup",
+            )
+
+    assert list(output_dir.iterdir()) == []
+
+
+@mock.patch("src.tasks.telemetry")
+def test_jsonl_to_parquet_ignore_errors(mock_telemetry, tmp_path):
+    """Malformed JSON lines are skipped when ignore_errors is enabled."""
+    input_file = tmp_path / "malformed.jsonl"
+    input_file.write_text('{"a": 1}\nnot valid json\n{"a": 2}\n', encoding="utf-8")
+    output_dir = tmp_path / "out"
+    output_dir.mkdir()
+
+    with mock.patch.object(tasks.jsonl_to_parquet, "send_event"):
+        encoded = tasks.jsonl_to_parquet.run(
+            input_files=[{"path": str(input_file), "display_name": "malformed.jsonl"}],
+            output_path=str(output_dir),
+            workflow_id="wf-ignore",
+            task_config={"ignore_errors": True},
+        )
+
+    out_path = _decode_task_result(encoded)["output_files"][0]["path"]
+    with duckdb.connect() as conn:
+        values = [
+            row[0]
+            for row in conn.read_parquet(out_path).fetchall()
+            if row[0] is not None
+        ]
+        assert values == [1, 2]
+
+
+@mock.patch("src.tasks.telemetry")
+def test_jsonl_to_parquet_empty_file(mock_telemetry, tmp_path):
+    """Empty JSONL file converts cleanly to an empty Parquet file."""
+    input_file = tmp_path / "empty.jsonl"
+    input_file.write_text("", encoding="utf-8")
+    output_dir = tmp_path / "out"
+    output_dir.mkdir()
+
+    with mock.patch.object(tasks.jsonl_to_parquet, "send_event"):
+        encoded = tasks.jsonl_to_parquet.run(
+            input_files=[{"path": str(input_file), "display_name": "empty.jsonl"}],
+            output_path=str(output_dir),
+            workflow_id="wf-empty",
+        )
+
+    out_path = _decode_task_result(encoded)["output_files"][0]["path"]
+    with duckdb.connect() as conn:
+        assert conn.read_parquet(out_path).fetchall() == []
+
+
+@mock.patch("src.tasks.telemetry")
+def test_jsonl_to_parquet_filtering_multiple_and_missing_path(mock_telemetry, tmp_path):
+    """Filter compatible inputs by filename/data_type/mime_type and skip entries without path."""
+    f_jsonl = tmp_path / "a.jsonl"
+    f_jsonl.write_text('{"x": 1}\n', encoding="utf-8")
+    f_ndjson = tmp_path / "b.ndjson"
+    f_ndjson.write_text('{"x": 2}\n', encoding="utf-8")
+    f_by_dtype = tmp_path / "c.raw"
+    f_by_dtype.write_text('{"x": 3}\n', encoding="utf-8")
+    f_by_mime = tmp_path / "d.raw"
+    f_by_mime.write_text('{"x": 4}\n', encoding="utf-8")
+    f_txt = tmp_path / "notes.txt"
+    f_txt.write_text("not jsonl\n", encoding="utf-8")
+    output_dir = tmp_path / "out"
+    output_dir.mkdir()
+
+    inputs = [
+        {"display_name": "missing_path_first.jsonl"},
+        {"path": str(f_jsonl), "display_name": "a.jsonl"},
+        {"path": str(f_ndjson), "display_name": "b.ndjson"},
+        {"path": str(f_by_dtype), "display_name": "c.raw", "data_type": "cloud-logs:gcp:jsonl"},
+        {"path": str(f_by_mime), "display_name": "d.raw", "mime_type": "application/x-ndjson"},
+        {"path": str(f_txt), "display_name": "notes.txt", "mime_type": "text/plain"},
+        {"display_name": "missing_path_last.jsonl"},
+    ]
+
+    with mock.patch.object(tasks.jsonl_to_parquet, "send_event") as mock_send_event:
+        encoded = tasks.jsonl_to_parquet.run(
+            input_files=inputs,
+            output_path=str(output_dir),
+            workflow_id="wf-multi",
+        )
+
+    result = _decode_task_result(encoded)
+    names = [f["display_name"] for f in result["output_files"]]
+    assert names == ["a.parquet", "b.parquet", "c.raw.parquet", "d.raw.parquet"]
+    assert result["meta"]["converted_files"] == 4
+    assert mock_send_event.call_args_list == [
+        mock.call("task-progress", data={"processed_files": i, "total_files": 4})
+        for i in range(1, 5)
+    ]
+
+
+@mock.patch("src.tasks.telemetry")
+def test_jsonl_to_parquet_no_compatible_inputs(mock_telemetry, tmp_path):
+    """Return empty output list with warning when no compatible JSONL files exist."""
+    encoded = tasks.jsonl_to_parquet.run(
+        input_files=[{"path": "/tmp/notes.txt", "display_name": "notes.txt"}],
+        output_path=str(tmp_path),
+        workflow_id="wf-none",
+    )
+
+    result = _decode_task_result(encoded)
+    assert result["output_files"] == []
+    assert "No compatible JSONL input files" in result["meta"]["warnings"]
+
+
+@mock.patch("src.tasks.telemetry")
+def test_jsonl_to_parquet_pipe_result(mock_telemetry, tmp_path):
+    """Read compatible files piped from an upstream task result."""
+    input_file = tmp_path / "piped.json_line"
+    input_file.write_text('{"stage": "upstream"}\n', encoding="utf-8")
+    output_dir = tmp_path / "out"
+    output_dir.mkdir()
+
+    upstream_result = create_task_result(
+        output_files=[
+            {
+                "path": str(input_file),
+                "display_name": "artifact.plaso.json_line",
+                "data_type": "plaso:psort:json_line",
+            }
+        ],
+        workflow_id="wf-pipe",
+    )
+
+    with mock.patch.object(tasks.jsonl_to_parquet, "send_event"):
+        encoded = tasks.jsonl_to_parquet.run(
+            pipe_result=upstream_result,
+            output_path=str(output_dir),
+            workflow_id="wf-pipe",
+        )
+
+    out_meta = _decode_task_result(encoded)["output_files"][0]
+    assert out_meta["display_name"] == "artifact.plaso.parquet"
+    with duckdb.connect() as conn:
+        assert conn.read_parquet(out_meta["path"]).fetchall() == [("upstream",)]
+
+
+def test_on_task_prerun():
+    """Verify task_prerun signal binds logging metadata."""
+    mock_task = mock.Mock()
+    mock_task.name = tasks.TASK_NAME
+
+    with mock.patch.object(tasks.log_root, "bind") as mock_bind:
+        tasks.on_task_prerun(
+            sender=None,
+            task_id="task-123",
+            task=mock_task,
+            args=(),
+            kwargs={},
+        )
+
+    mock_bind.assert_called_once_with(
+        task_id="task-123",
+        task_name=tasks.TASK_NAME,
+        worker_name=tasks.TASK_METADATA["display_name"],
+    )
