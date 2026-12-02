@@ -15,6 +15,7 @@
 import contextlib
 import gc
 import json
+import os
 import subprocess
 import sys
 import threading
@@ -57,6 +58,14 @@ class Utils(unittest.TestCase):
         """Helper function to check if file does not exists."""
         if Path(path).resolve().is_file():
             raise AssertionError(f"File exists: {path}")
+
+    def assertFileIsReadOnly(self, path):
+        """Helper function to check that a mounted file cannot be written."""
+        if not os.statvfs(path).f_flag & os.ST_RDONLY:
+            raise AssertionError(f"Mount is not read-only: {path}")
+        with self.assertRaises(OSError):
+            with open(path, "w") as handle:
+                handle.write("openrelik")
 
     def test_BlkInfo(self):
         bd = mount_utils.BlockDevice("./test_data/image_vfat.img")
@@ -223,6 +232,7 @@ class Utils(unittest.TestCase):
         self.assertEqual(len(bd.mountpoints), 1)
         for folder in bd.mountpoints:
             self.assertFileExists(f"{folder}/testfile.txt")
+            self.assertFileIsReadOnly(f"{folder}/testfile.txt")
 
         bd.umount()
         self.assertEqual(bd.dm_devices, [])
@@ -239,6 +249,7 @@ class Utils(unittest.TestCase):
         self.assertEqual(len(bd.mountpoints), 1)
         for folder in bd.mountpoints:
             self.assertFileExists(f"{folder}/testfile.txt")
+            self.assertFileIsReadOnly(f"{folder}/testfile.txt")
 
         bd.umount()
         self.assertEqual(bd.dm_devices, [])
@@ -256,6 +267,7 @@ class Utils(unittest.TestCase):
         self.assertEqual(len(bd.mountpoints), 1)
         for folder in bd.mountpoints:
             self.assertFileExists(f"{folder}/testfile.txt")
+            self.assertFileIsReadOnly(f"{folder}/testfile.txt")
 
         bd.umount()
         self.assertEqual(bd.dm_devices, [])
@@ -272,6 +284,7 @@ class Utils(unittest.TestCase):
         self.assertEqual(len(bd.mountpoints), 1)
         for folder in bd.mountpoints:
             self.assertFileExists(f"{folder}/testfile.txt")
+            self.assertFileIsReadOnly(f"{folder}/testfile.txt")
 
         bd.umount()
         self.assertEqual(bd.dm_devices, [])
@@ -290,8 +303,13 @@ class Utils(unittest.TestCase):
                 self.assertEqual(len(bd1.dm_devices), 1)
                 self.assertEqual(len(bd2.dm_devices), 1)
                 self.assertNotEqual(bd1.dm_devices, bd2.dm_devices)
+                contents = []
                 for folder in bd1.mountpoints + bd2.mountpoints:
                     self.assertFileExists(f"{folder}/testfile.txt")
+                    self.assertFileIsReadOnly(f"{folder}/testfile.txt")
+                    contents.append(Path(f"{folder}/testfile.txt").read_bytes())
+                self.assertEqual(len(contents), 2)
+                self.assertEqual(contents[0], contents[1])
             finally:
                 bd2.umount()
         finally:
@@ -865,6 +883,41 @@ class Utils(unittest.TestCase):
             [("/dev/loop0p1", 0, 10), ("/dev/loop0p2", 20, 30)],
         )
 
+    @patch("openrelik_worker_common.mount_utils.os.path.exists")
+    @patch("openrelik_worker_common.mount_utils.subprocess.run")
+    def test_GetFsTypeNoFilesystem(self, mock_subprocess, mock_exists):
+        mock_subprocess.return_value = subprocess.CompletedProcess(
+            args=[], stdout="", stderr="", returncode=2
+        )
+        mock_exists.return_value = True
+        bd = mount_utils.BlockDevice("./test_data/image_lvm2.img")
+
+        with self.assertRaises(mount_utils.NoFilesystemError) as e:
+            bd._get_fstype("/dev/mapper/openrelik-test-1")
+        self.assertEqual(
+            str(e.exception),
+            "No filesystem found on /dev/mapper/openrelik-test-1",
+        )
+
+    @patch("openrelik_worker_common.mount_utils.os.path.exists")
+    @patch("openrelik_worker_common.mount_utils.subprocess.run")
+    def test_GetFsTypeMissingDeviceIsNotNoFilesystemError(
+        self, mock_subprocess, mock_exists
+    ):
+        mock_subprocess.return_value = subprocess.CompletedProcess(
+            args=[], stdout="", stderr="", returncode=2
+        )
+        mock_exists.return_value = False
+        bd = mount_utils.BlockDevice("./test_data/image_lvm2.img")
+
+        with self.assertRaises(RuntimeError) as e:
+            bd._get_fstype("/dev/mapper/openrelik-missing")
+        self.assertNotIsInstance(e.exception, mount_utils.NoFilesystemError)
+        self.assertEqual(
+            str(e.exception),
+            "Error running blkid on /dev/mapper/openrelik-missing:  ",
+        )
+
     def test_BuildLvmTableLinear(self):
         bd = mount_utils.BlockDevice("./test_data/image_lvm2.img")
         lv = self._lvs_row()
@@ -1008,19 +1061,32 @@ class Utils(unittest.TestCase):
         mock_is_supported_fs,
         mock_remove_dm,
     ):
-        mock_report.side_effect = [[self._pvs_row()], [self._lvs_row()]]
+        mock_report.side_effect = [
+            [self._pvs_row()],
+            [
+                self._lvs_row(name="openrelik-lv1", lv_uuid="lv-uuid-1"),
+                self._lvs_row(name="openrelik-lv2", lv_uuid="lv-uuid-2"),
+            ],
+        ]
         mock_build_table.return_value = "0 16384 linear /dev/loop0 2048"
-        mock_is_supported_fs.side_effect = mount_utils.NoFilesystemError(
-            "No filesystem found"
-        )
+
+        def is_supported(path):
+            if path.endswith("-1"):
+                raise mount_utils.NoFilesystemError("No filesystem found")
+            return True
+
+        mock_is_supported_fs.side_effect = is_supported
         bd = mount_utils.BlockDevice("./test_data/image_lvm2.img")
 
         with self.assertLogs(
             "openrelik_worker_common.mount_utils", level="WARNING"
         ) as cm:
-            self.assertEqual(bd._get_lvm_mount_targets(["/dev/loop0"]), [])
+            targets = bd._get_lvm_mount_targets(["/dev/loop0"])
 
+        self.assertEqual(len(targets), 1)
+        self.assertTrue(targets[0].endswith("-2"))
         mock_remove_dm.assert_called_once()
+        self.assertTrue(mock_remove_dm.call_args.args[0].endswith("-1"))
         self.assertIn("No filesystem found", cm.output[0])
 
     @patch.object(mount_utils.BlockDevice, "_remove_dm_devices")
