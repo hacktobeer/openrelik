@@ -101,3 +101,23 @@ from a device that does not exist, so genuine `blkid` failures still surface.
 - LVM2 man pages: `pvs(8)`, `lvs(8)`, `vgchange(8)`.
 - Dissect target LVM2 support: https://github.com/fox-it/dissect.target
 - The Sleuth Kit volume system: https://github.com/sleuthkit/sleuthkit
+
+## Concurrency and prior art (2026-12-02)
+
+The activation sequence above assumes one mount at a time on a quiet host. Workers are
+privileged containers sharing one kernel, so that assumption does not hold. `vgchange`
+creates host-global device-mapper names, and a container that runs `vgchange -an` can
+deactivate a volume group another container is reading. Two images with the same VG or LV
+names collide, and the host's own VGs are in the same namespace. The failure modes and
+the options examined are in `research-lvm.md`.
+
+Turbinia has LVM support in `turbinia/workers/partitions.py:80` and
+`turbinia/processors/mount_local.py:257`. dfVFS enumerates the logical volume and its
+UUID, then `lvdisplay --colon --select lv_uuid=<uuid>` finds the device path and volume
+group, and `vgchange -a y <vg>` activates it. Cleanup runs `vgchange -a n <vg>`. The UUID
+lookup is useful prior art, but activation is still by volume group name and there is no
+protection between concurrent tasks, so it does not address the collision problem.
+
+The design uses scoped read-only metadata queries and per-instance device-mapper linear
+and striped tables. It never activates a volume group, so the names it creates are its
+own and the image is not written to.
