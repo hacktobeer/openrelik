@@ -142,13 +142,18 @@ def test_extract_full_file_path_task_mount_failure(mock_celery_task, mock_depend
 
     mock_dependencies["create_task_result"].return_value = "result"
 
-    extractfiles.extract_full_file_path_task.__class__.run(
+    result = extractfiles.extract_full_file_path_task.__class__.run(
         mock_celery_task, task_config={"file_paths": "/path/to/file"}, workflow_id="wf1"
     )
 
+    assert result == "result"
     mock_bd_instance.mount.assert_called_once()
     mock_dependencies["create_output_file"].assert_not_called()
     mock_bd_instance.umount.assert_called_once()
+    task_report = mock_dependencies["create_task_result"].call_args.kwargs["task_report"]
+    assert task_report["summary"] == "1 file(s) could not be extracted."
+    assert "/path/to/file" in task_report["content"]
+    assert "no mountpoints found" in task_report["content"]
 
 
 def test_extract_full_file_path_task_file_not_found(
@@ -166,12 +171,17 @@ def test_extract_full_file_path_task_file_not_found(
 
     mock_dependencies["create_task_result"].return_value = "result"
 
-    extractfiles.extract_full_file_path_task.__class__.run(
+    result = extractfiles.extract_full_file_path_task.__class__.run(
         mock_celery_task, task_config={"file_paths": "/path/to/file"}, workflow_id="wf1"
     )
 
+    assert result == "result"
     mock_dependencies["create_output_file"].assert_not_called()
     mock_bd_instance.umount.assert_called_once()
+    task_report = mock_dependencies["create_task_result"].call_args.kwargs["task_report"]
+    assert task_report["summary"] == "1 file(s) could not be extracted."
+    assert "/path/to/file" in task_report["content"]
+    assert "not found" in task_report["content"]
 
 
 def test_extract_full_file_path_task_copy_failure(mock_celery_task, mock_dependencies):
@@ -193,15 +203,19 @@ def test_extract_full_file_path_task_copy_failure(mock_celery_task, mock_depende
 
     mock_dependencies["create_task_result"].return_value = "result"
 
-    with pytest.raises(RuntimeError, match="Failed to extract"):
-        extractfiles.extract_full_file_path_task.__class__.run(
-            mock_celery_task,
-            task_config={"file_paths": "/path/to/file"},
-            workflow_id="wf1",
-        )
+    result = extractfiles.extract_full_file_path_task.__class__.run(
+        mock_celery_task,
+        task_config={"file_paths": "/path/to/file"},
+        workflow_id="wf1",
+    )
 
+    assert result == "result"
     mock_dependencies["shutil_copy"].assert_called_once()
     mock_bd_instance.umount.assert_called_once()
+    task_report = mock_dependencies["create_task_result"].call_args.kwargs["task_report"]
+    assert task_report["summary"] == "1 file(s) could not be extracted."
+    assert "/path/to/file" in task_report["content"]
+    assert "copy failed" in task_report["content"]
 
 
 def test_extract_full_file_path_task_copy_failure_partial_success(
@@ -239,6 +253,10 @@ def test_extract_full_file_path_task_copy_failure_partial_success(
         len(mock_dependencies["create_task_result"].call_args.kwargs["output_files"])
         == 1
     )
+    task_report = mock_dependencies["create_task_result"].call_args.kwargs["task_report"]
+    assert task_report["summary"] == "1 file(s) could not be extracted."
+    assert "/first" in task_report["content"]
+    assert "copy failed" in task_report["content"]
     mock_bd_instance.umount.assert_called_once()
 
 

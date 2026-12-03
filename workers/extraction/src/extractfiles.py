@@ -20,6 +20,7 @@ from openrelik_common import telemetry
 from openrelik_common.logging import Logger
 from openrelik_worker_common.file_utils import create_output_file
 from openrelik_worker_common.mount_utils import BlockDevice
+from openrelik_worker_common.reporting import MarkdownTable, Priority, Report
 from openrelik_worker_common.task_utils import create_task_result, get_input_files
 
 from .app import celery
@@ -104,7 +105,7 @@ def extract_full_file_path_task(
     telemetry.add_attribute_to_current_span("task_config", task_config)
     telemetry.add_attribute_to_current_span("workflow_id", workflow_id)
 
-    copy_errors = 0
+    failed_paths: list[tuple[str, str]] = []
     for input_file in input_files:
         input_file_path = input_file.get("path")
         if not input_file_path:
@@ -120,12 +121,17 @@ def extract_full_file_path_task(
 
             if not mountpoints:
                 logger.warning(f"No mountpoints found for {input_file_path}")
+                failed_paths.extend(
+                    (requested_path, "no mountpoints found")
+                    for requested_path in file_paths
+                )
                 continue
 
             for requested_path in file_paths:
                 # requested_path might be absolute (e.g. /etc/ssh/sshd_config)
                 # Make sure it's parsed relative to mountpoint.
                 clean_path = requested_path.lstrip(os.path.sep)
+                found = False
 
                 for mountpoint in mountpoints:
                     # Verify path and make sure no path traversal is possible. The requested path must be within the mountpoint.
@@ -146,6 +152,7 @@ def extract_full_file_path_task(
                         logger.warning(
                             f"Skipping symlink {requested_path} in {mountpoint}"
                         )
+                        found = True
                         continue
 
                     real_full_path = os.path.realpath(full_path)
@@ -157,9 +164,11 @@ def extract_full_file_path_task(
                         logger.warning(
                             f"Skipping path resolving outside mountpoint {mountpoint}: {requested_path}"
                         )
+                        found = True
                         continue
 
                     if os.path.exists(full_path) and os.path.isfile(full_path):
+                        found = True
                         logger.info(f"Extracting {requested_path} from {mountpoint}")
 
                         output_file = create_output_file(
@@ -176,23 +185,39 @@ def extract_full_file_path_task(
                             )
                             output_files.append(output_file.to_dict())
                         except Exception as e:
-                            copy_errors += 1
+                            failed_paths.append(
+                                (requested_path, f"copy failed: {e}")
+                            )
                             logger.error(
                                 f"Error copying file {full_path} to {output_file.path}: {e}"
                             )
                             continue
 
+                if not found:
+                    failed_paths.append((requested_path, "not found"))
+
         finally:
             logger.info(f"Unmounting {input_file_path}")
             bd.umount()
 
-    if copy_errors and not output_files:
-        raise RuntimeError(
-            f"Failed to extract any of the {copy_errors} matched files"
-        )
+    task_report = None
+    if failed_paths:
+        report = Report("Extract files report")
+        report.summary = f"{len(failed_paths)} file(s) could not be extracted."
+        report.priority = Priority.MEDIUM
+        section = report.add_section()
+        section.add_header("Files not extracted")
+        table = MarkdownTable(["path", "reason"])
+        for requested_path, reason in failed_paths:
+            table.add_row([requested_path, reason])
+        section.add_table(table)
+        task_report = report.to_dict()
 
     logger.info(f"Done {TASK_NAME} for workflow {workflow_id}")
-    return create_task_result(
-        output_files=output_files,
-        workflow_id=workflow_id,
-    )
+    result = {
+        "output_files": output_files,
+        "workflow_id": workflow_id,
+    }
+    if task_report is not None:
+        result["task_report"] = task_report
+    return create_task_result(**result)
