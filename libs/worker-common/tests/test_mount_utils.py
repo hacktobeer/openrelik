@@ -76,17 +76,15 @@ class Utils(unittest.TestCase):
         # lsblk output varies by util-linux version: unmounted devices report
         # "mountpoints": [null] on older releases and [] on newer ones.
         self.assertIn(dev.pop("mountpoints", []), ([], [None]))
-        self.assertEqual(
-            dev,
-            {
-                "name": "loop0",
-                "maj:min": "7:0",
-                "rm": False,
-                "size": 1048576,
-                "ro": True,
-                "type": "loop",
-            },
-        )
+        # The loop number depends on what the host has free, so compare against
+        # the device losetup actually allocated.
+        self.assertEqual(dev["name"], os.path.basename(bd.blkdevice))
+        self.assertRegex(dev["maj:min"], r"^7:\d+$")
+        self.assertFalse(dev["rm"])
+        self.assertEqual(dev["size"], 1048576)
+        self.assertTrue(dev["ro"])
+        self.assertEqual(dev["type"], "loop")
+        bd.umount()
 
     @patch("openrelik_worker_common.mount_utils.BlockDevice._losetup")
     @patch("openrelik_worker_common.mount_utils.subprocess.run")
@@ -192,15 +190,24 @@ class Utils(unittest.TestCase):
         hostname = mount_utils.BlockDevice._get_hostname(None)
         self.assertEqual(hostname, "mynodename")
 
-    def test_NbdSetup(self):
-        bd = mount_utils.BlockDevice("./test_data/image_vfat.img")
+    @patch.object(mount_utils.BlockDevice, "_is_important_partition")
+    @patch.object(mount_utils.BlockDevice, "_get_free_nbd_device")
+    def test_NbdSetup(self, mock_nbd, mock_important):
+        mock_nbd.return_value = "/dev/nbd0"
+        mock_important.return_value = False
+
+        bd = mount_utils.BlockDevice("./test_data/image_with_partitions.qcow2")
         bd.setup()
-        self.assertEqual(bd.blkdevice, "/dev/loop0")
+        self.assertEqual(bd.blkdevice, "/dev/nbd0")
+        bd.umount()
 
     def test_LoSetup(self):
         bd = mount_utils.BlockDevice("./test_data/image_vfat.img")
         bd.setup()
-        self.assertEqual(bd.blkdevice, "/dev/loop0")
+        self.assertTrue(bd.blkdevice.startswith("/dev/loop"))
+        self.assertTrue(os.path.exists(bd.blkdevice))
+        bd.umount()
+        self.assertIsNone(bd.blkdevice)
 
     def test_LoSetupFail(self):
         with self.assertRaises(RuntimeError) as e:
@@ -607,11 +614,12 @@ class Utils(unittest.TestCase):
         bd.setup()
         bd.mountroot = self.mountroot
 
+        missing_partition = f"{bd.blkdevice}p999"
         with self.assertRaises(RuntimeError) as e:
-            bd.mount(partition_name="/dev/loop0p999")
+            bd.mount(partition_name=missing_partition)
         self.assertEqual(
             str(e.exception),
-            "Error running mount: partition name /dev/loop0p999 not found",
+            f"Error running mount: partition name {missing_partition} not found",
         )
 
         bd.umount()
@@ -623,7 +631,7 @@ class Utils(unittest.TestCase):
         bd = mount_utils.BlockDevice("./test_data/image_with_partitions.img")
         bd.setup()
         bd.mountroot = self.mountroot
-        bd.mount(partition_name="/dev/loop0p1")
+        bd.mount(partition_name=bd.partitions[0])
 
         for folder in bd.mountpoints:
             self.assertFileExists(f"{folder}/testfile.txt")
@@ -658,7 +666,10 @@ class Utils(unittest.TestCase):
 
         bd = mount_utils.BlockDevice("./test_data/image_with_partitions.img")
         bd.setup()
-        self.assertEqual(bd.partitions, ["/dev/loop0p1", "/dev/loop0p2"])
+        self.assertEqual(
+            bd.partitions,
+            [f"{bd.blkdevice}p1", f"{bd.blkdevice}p2"],
+        )
 
     @patch("openrelik_worker_common.mount_utils.subprocess.run")
     def test_DetachDevice(self, mock_subprocess):
