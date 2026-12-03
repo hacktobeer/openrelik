@@ -1231,6 +1231,31 @@ class Utils(unittest.TestCase):
 
         self.assertEqual(bd._get_lvm_devices(), ["/dev/loop0p1"])
 
+    @patch.object(mount_utils.BlockDevice, "_is_important_partition")
+    @patch.object(mount_utils.BlockDevice, "_is_lvm2_member")
+    def test_ParsePartitionsSkipsLvmProbeForSmallPartitions(
+        self, mock_lvm2_member, mock_important
+    ):
+        mock_lvm2_member.return_value = False
+        mock_important.return_value = False
+        bd = mount_utils.BlockDevice("./test_data/image_vfat.img")
+        bd.blkdevice = "/dev/loop0"
+        bd.blkdeviceinfo = {
+            "blockdevices": [
+                {
+                    "name": "loop0",
+                    "children": [
+                        {"name": "loop0p1", "size": 1048576},
+                        {"name": "loop0p2", "size": bd.min_partition_size},
+                    ],
+                }
+            ]
+        }
+
+        self.assertEqual(bd._parse_partitions(), [])
+        mock_lvm2_member.assert_called_once_with("/dev/loop0p2")
+        self.assertEqual(mock_important.call_count, 2)
+
     @patch.object(mount_utils.BlockDevice, "_detach_device")
     @patch.object(mount_utils.BlockDevice, "_remove_dm_devices")
     @patch.object(mount_utils.BlockDevice, "_parse_partitions")
