@@ -104,6 +104,7 @@ def extract_full_file_path_task(
     telemetry.add_attribute_to_current_span("task_config", task_config)
     telemetry.add_attribute_to_current_span("workflow_id", workflow_id)
 
+    copy_errors = 0
     for input_file in input_files:
         input_file_path = input_file.get("path")
         if not input_file_path:
@@ -175,16 +176,20 @@ def extract_full_file_path_task(
                             )
                             output_files.append(output_file.to_dict())
                         except Exception as e:
+                            copy_errors += 1
                             logger.error(
                                 f"Error copying file {full_path} to {output_file.path}: {e}"
                             )
                             continue
 
-        except Exception as e:
-            logger.error(f"Error processing disk image {input_file_path}: {e}")
         finally:
             logger.info(f"Unmounting {input_file_path}")
             bd.umount()
+
+    if copy_errors and not output_files:
+        raise RuntimeError(
+            f"Failed to extract any of the {copy_errors} matched files"
+        )
 
     logger.info(f"Done {TASK_NAME} for workflow {workflow_id}")
     return create_task_result(
