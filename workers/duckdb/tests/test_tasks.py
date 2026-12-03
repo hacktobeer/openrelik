@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import base64
+from decimal import Decimal
 import gzip
 import json
 from unittest import mock
@@ -438,3 +439,180 @@ def test_on_task_prerun():
         task_name=tasks.TASK_NAME,
         worker_name=tasks.TASK_METADATA["display_name"],
     )
+
+
+@mock.patch("src.tasks.telemetry")
+def test_jsonl_to_parquet_mixed_sign_integers_stay_int64(mock_telemetry, tmp_path):
+    """Mixed positive/negative 64-bit integers write as INT64, not lossy Float64."""
+    input_file = tmp_path / "plaso.json_line"
+    input_file.write_text(
+        '{"timestamp": 1700000000000001, "message": "modern", "date_time": {"timestamp": 1700000000000001, "type": "a"}}\n'
+        '{"timestamp": -11644473600000001, "message": "filetime", "date_time": {"timestamp": -11644473600000001, "type": "b"}}\n'
+        '{"timestamp": 0, "message": "epoch", "date_time": null}\n',
+        encoding="utf-8",
+    )
+    output_dir = tmp_path / "out"
+    output_dir.mkdir()
+
+    with mock.patch.object(tasks.jsonl_to_parquet, "send_event"):
+        encoded = tasks.jsonl_to_parquet.run(
+            input_files=[{"path": str(input_file), "display_name": "plaso.json_line"}],
+            output_path=str(output_dir),
+            workflow_id="wf-int64",
+        )
+
+    out_path = _decode_task_result(encoded)["output_files"][0]["path"]
+    with duckdb.connect() as conn:
+        rel = conn.read_parquet(out_path)
+        col_types = dict(zip(rel.columns, [str(t) for t in rel.types]))
+        assert col_types["timestamp"] == "BIGINT"
+        assert col_types["message"] == "VARCHAR"
+        assert col_types["date_time"] == 'STRUCT("timestamp" BIGINT, "type" VARCHAR)'
+        rows = conn.execute(
+            "SELECT timestamp, message, date_time FROM read_parquet(?) ORDER BY timestamp",
+            [out_path],
+        ).fetchall()
+        assert rows == [
+            (-11644473600000001, "filetime", {"timestamp": -11644473600000001, "type": "b"}),
+            (0, "epoch", None),
+            (1700000000000001, "modern", {"timestamp": 1700000000000001, "type": "a"}),
+        ]
+
+
+@mock.patch("src.tasks.telemetry")
+def test_jsonl_to_parquet_uint64_integers_stay_ubigint(mock_telemetry, tmp_path):
+    """Unsigned 64-bit integers above INT64_MAX write as UBIGINT, not Float64."""
+    input_file = tmp_path / "uint64.jsonl"
+    input_file.write_text(
+        '{"id": 18446744073709551615}\n'
+        '{"id": 1}\n',
+        encoding="utf-8",
+    )
+    output_dir = tmp_path / "out"
+    output_dir.mkdir()
+
+    with mock.patch.object(tasks.jsonl_to_parquet, "send_event"):
+        encoded = tasks.jsonl_to_parquet.run(
+            input_files=[{"path": str(input_file), "display_name": "uint64.jsonl"}],
+            output_path=str(output_dir),
+            workflow_id="wf-uint64",
+        )
+
+    out_path = _decode_task_result(encoded)["output_files"][0]["path"]
+    with duckdb.connect() as conn:
+        rel = conn.read_parquet(out_path)
+        assert [str(t) for t in rel.types] == ["UBIGINT"]
+        rows = conn.execute("SELECT id FROM read_parquet(?) ORDER BY id", [out_path]).fetchall()
+        assert rows == [(1,), (18446744073709551615,)]
+
+
+@mock.patch("src.tasks.telemetry")
+def test_jsonl_to_parquet_over_64bit_integers_avoid_float(mock_telemetry, tmp_path):
+    """Integers spanning negative and >INT64_MAX write as exact DECIMAL(38,0)."""
+    input_file = tmp_path / "huge.jsonl"
+    input_file.write_text(
+        '{"val": 9223372036854775808}\n'
+        '{"val": -1}\n',
+        encoding="utf-8",
+    )
+    output_dir = tmp_path / "out"
+    output_dir.mkdir()
+
+    with mock.patch.object(tasks.jsonl_to_parquet, "send_event"):
+        encoded = tasks.jsonl_to_parquet.run(
+            input_files=[{"path": str(input_file), "display_name": "huge.jsonl"}],
+            output_path=str(output_dir),
+            workflow_id="wf-huge",
+        )
+
+    out_path = _decode_task_result(encoded)["output_files"][0]["path"]
+    with duckdb.connect() as conn:
+        rel = conn.read_parquet(out_path)
+        assert [str(t) for t in rel.types] == ["DECIMAL(38,0)"]
+        rows = conn.execute("SELECT val FROM read_parquet(?) ORDER BY val", [out_path]).fetchall()
+        assert rows == [(Decimal("-1"),), (Decimal("9223372036854775808"),)]
+
+
+def test_narrow_hugeint_type_all_null():
+    """All-null HUGEINT bounds narrow to BIGINT."""
+    assert tasks._narrow_hugeint_type(None, None) == "BIGINT"
+
+
+def test_convert_jsonl_to_parquet_invalid_compression(tmp_path):
+    """_convert_jsonl_to_parquet rejects unsupported compression codecs directly."""
+    with pytest.raises(ValueError, match="Unsupported Parquet compression 'lzma'"):
+        tasks._convert_jsonl_to_parquet(
+            str(tmp_path / "in.jsonl"),
+            str(tmp_path / "out.parquet"),
+            compression="lzma",
+        )
+
+
+@mock.patch("src.tasks.telemetry")
+def test_jsonl_to_parquet_empty_json_key_in_struct_does_not_crash(
+    mock_telemetry, tmp_path
+):
+    """Empty-string JSON keys in structs skip narrowing instead of failing SQL binding."""
+    input_file = tmp_path / "empty_key.jsonl"
+    input_file.write_text(
+        '{"timestamp": 1700000000000001, "reg": {"": "default", "ts": 10}, "nested": {"inner": {"": "a"}, "ts": 10}, "with_list": {"items": [{"": "x"}], "ts": 10}}\n'
+        '{"timestamp": -11644473600000001, "reg": {"": "default2", "ts": -10}, "nested": {"inner": {"": "b"}, "ts": -10}, "with_list": {"items": [{"": "y"}], "ts": -10}}\n',
+        encoding="utf-8",
+    )
+    output_dir = tmp_path / "out"
+    output_dir.mkdir()
+
+    with mock.patch.object(tasks.jsonl_to_parquet, "send_event"):
+        encoded = tasks.jsonl_to_parquet.run(
+            input_files=[{"path": str(input_file), "display_name": "empty_key.jsonl"}],
+            output_path=str(output_dir),
+            workflow_id="wf-empty-key",
+        )
+
+    out_path = _decode_task_result(encoded)["output_files"][0]["path"]
+    with duckdb.connect() as conn:
+        rel = conn.read_parquet(out_path)
+        col_types = dict(zip(rel.columns, [str(t) for t in rel.types]))
+        assert col_types["timestamp"] == "BIGINT"
+        rows = conn.execute(
+            "SELECT timestamp FROM read_parquet(?) ORDER BY timestamp",
+            [out_path],
+        ).fetchall()
+        assert rows == [(-11644473600000001,), (1700000000000001,)]
+
+
+@mock.patch("src.tasks.telemetry")
+def test_jsonl_to_parquet_src_struct_does_not_collide_with_sql_alias(
+    mock_telemetry, tmp_path
+):
+    """A struct column named _src with a field matching a top-level column narrows cleanly."""
+    input_file = tmp_path / "alias_collision.jsonl"
+    input_file.write_text(
+        '{"ts": "not-an-int", "_src": {"ts": 1700000000000001}}\n'
+        '{"ts": "still-a-str", "_src": {"ts": -11644473600000001}}\n',
+        encoding="utf-8",
+    )
+    output_dir = tmp_path / "out"
+    output_dir.mkdir()
+
+    with mock.patch.object(tasks.jsonl_to_parquet, "send_event"):
+        encoded = tasks.jsonl_to_parquet.run(
+            input_files=[{"path": str(input_file), "display_name": "alias_collision.jsonl"}],
+            output_path=str(output_dir),
+            workflow_id="wf-alias",
+        )
+
+    out_path = _decode_task_result(encoded)["output_files"][0]["path"]
+    with duckdb.connect() as conn:
+        rel = conn.read_parquet(out_path)
+        col_types = dict(zip(rel.columns, [str(t) for t in rel.types]))
+        assert col_types["ts"] == "VARCHAR"
+        assert col_types["_src"] == "STRUCT(ts BIGINT)"
+        rows = conn.execute(
+            'SELECT ts, "_src" FROM read_parquet(?) ORDER BY ts',
+            [out_path],
+        ).fetchall()
+        assert rows == [
+            ("not-an-int", {"ts": 1700000000000001}),
+            ("still-a-str", {"ts": -11644473600000001}),
+        ]
