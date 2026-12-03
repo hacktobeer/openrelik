@@ -61,8 +61,9 @@ Implements idea.md (#40), following design.md.
   `libs/worker-common/openrelik_worker_common/mount_utils.py` (R4).
 - [x] T2: Add the LVM helpers `_is_lvm2_member`, `_required_lvm_tools_available`,
   `_get_lvm_devices`, `_lvm_report` (`pvs`/`lvs` JSON with `--devices`, `--nohints`,
-  `--units b`, `--nosuffix`), `_build_lvm_table`, and `_get_lvm_mount_targets` in
-  `mount_utils.py` (R1, R2, R3, R6, R8, R11).
+  `--units b`, `--nosuffix`), `_build_lvm_table`, `_get_lvm_mount_targets`,
+  `_wait_for_dm_device`, and `_get_dm_fstype` in `mount_utils.py` (R1, R2, R3, R6,
+  R8, R11).
 - [x] T3: Wire LVM detection into `_parse_partitions()` for the whole-disk and
   per-partition cases, collect all physical volumes in the image, and deduplicate
   logical volumes by `lv_uuid` (R1, R2, R3, R11).
@@ -97,7 +98,9 @@ Implements idea.md (#40), following design.md.
   `test_BuildLvmTableMultiSegment` assert the generated tables include `pe_start` and
   the correct per-instance names. `test_CreateDmDevice` asserts the read-only
   `dmsetup` command, and the integration mount tests assert the files are readable
-  read-only.
+  read-only. `test_WaitForDmDevice*` and `test_GetDmFstype*` cover waiting for a new
+  device-mapper device to become readable and retrying `blkid` under concurrent
+  mounts.
 - R8: `test_LvmReportError`, `test_LvmReportInvalidJson`, `test_CreateDmDeviceError`,
   `test_RemoveDmDevicesError`, and
   `test_GetLvmMountTargetsPropagatesUnexpectedErrors` assert error propagation.

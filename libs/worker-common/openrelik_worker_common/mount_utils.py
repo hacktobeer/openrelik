@@ -75,6 +75,10 @@ class BlockDevice:
     LOCK_TIMEOUT_SECONDS = 6 * 60 * 60  #: Default 6 hours
     LOCK_RENEW_INTERVAL_SECONDS = 60 * 60  #: Renew every 1 hour while mounted
     MAX_MOUNTPATH_SIZE = 500  #: Default 500
+    DM_READY_TIMEOUT_SECONDS = 2.0  #: Wait for a new dm device to be readable
+    DM_READY_POLL_SECONDS = 0.05  #: Poll interval while waiting for a dm device
+    DM_FSTYPE_ATTEMPTS = 3  #: blkid attempts on a new dm device
+    DM_FSTYPE_RETRY_SECONDS = 0.1  #: Delay between blkid attempts
 
     def __init__(
         self,
@@ -514,7 +518,16 @@ class BlockDevice:
         Returns:
             tuple: tuple of return bool and error message
         """
-        tools = ["lsblk", "blkid", "mount", "qemu-nbd", "sudo", "fdisk", "ntfsinfo"]
+        tools = [
+            "lsblk",
+            "blkid",
+            "blockdev",
+            "mount",
+            "qemu-nbd",
+            "sudo",
+            "fdisk",
+            "ntfsinfo",
+        ]
         missing_tools = [tool for tool in tools if not shutil.which(tool)]
 
         if missing_tools:
@@ -977,6 +990,72 @@ class BlockDevice:
         self.dm_devices.append(name)
         logger.info(f"Created device-mapper device {name}")
 
+    def _wait_for_dm_device(self, path: str, expected_size: int) -> None:
+        """Wait until a new device-mapper device is readable at the expected size.
+
+        dmsetup create can return before the device node is present and the
+        device is readable. blkid run in that window reports no filesystem.
+        blockdev opens the device and reports its size, so a matching size is a
+        cheap readiness check.
+
+        Args:
+            path (str): device-mapper device path.
+            expected_size (int): expected device size in bytes.
+
+        Raises:
+            RuntimeError: If the device does not become ready in time.
+        """
+        deadline = time.monotonic() + self.DM_READY_TIMEOUT_SECONDS
+        last_output = ""
+        while True:
+            process = subprocess.run(
+                ["sudo", "blockdev", "--getsize64", path],
+                capture_output=True,
+                check=False,
+                text=True,
+            )
+            last_output = f"{process.stderr} {process.stdout}"
+            if process.returncode == 0:
+                try:
+                    if int(process.stdout.strip()) == expected_size:
+                        return
+                except ValueError:
+                    pass
+
+            if time.monotonic() >= deadline:
+                raise RuntimeError(
+                    f"Device-mapper device {path} did not become ready: {last_output}"
+                )
+            time.sleep(self.DM_READY_POLL_SECONDS)
+
+    def _get_dm_fstype(self, path: str) -> str:
+        """Return a new device-mapper device's filesystem type.
+
+        blkid can still race with udev and the kernel under concurrent mounts,
+        so a no-filesystem result or a blkid error is retried briefly before it
+        is treated as final.
+
+        Args:
+            path (str): device-mapper device path.
+
+        Returns:
+            str: the filesystem type.
+
+        Raises:
+            NoFilesystemError: If the device has no filesystem after the retries.
+            RuntimeError: If blkid fails after the retries.
+        """
+        last_error = None
+        for attempt in range(self.DM_FSTYPE_ATTEMPTS):
+            try:
+                return self._get_fstype(path)
+            except (NoFilesystemError, RuntimeError) as error:
+                last_error = error
+                if attempt + 1 < self.DM_FSTYPE_ATTEMPTS:
+                    time.sleep(self.DM_FSTYPE_RETRY_SECONDS)
+
+        raise last_error
+
     def _remove_dm_device(self, name: str) -> None:
         """Remove a device-mapper device created by this instance.
 
@@ -1088,12 +1167,22 @@ class BlockDevice:
                 self._create_dm_device(name, table)
                 path = f"/dev/mapper/{name}"
                 try:
-                    if self._is_supported_fs(path):
+                    self._wait_for_dm_device(path, int(lv["lv_size"]))
+                    fstype = self._get_dm_fstype(path)
+                    if fstype and fstype in self.supported_fstypes:
                         mount_targets.append(path)
                         logger.info(
                             f"Mapped logical volume {vg_uuid}/{lv_uuid} to {path}"
                         )
+                    elif fstype:
+                        logger.warning(
+                            f"Ignoring logical volume {path} as fs type {fstype} not supported!"
+                        )
+                        self._remove_dm_device(name)
                     else:
+                        logger.warning(
+                            f"Ignoring logical volume {path} as fs type not available!"
+                        )
                         self._remove_dm_device(name)
                 except NoFilesystemError as error:
                     # Unformatted logical volumes are expected and nothing to mount.
