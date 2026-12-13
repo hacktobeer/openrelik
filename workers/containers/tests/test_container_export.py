@@ -23,9 +23,11 @@ from uuid import uuid4
 from openrelik_worker_common.file_utils import create_output_file
 
 from src.container_export import (
+    container_export,
     export_container,
     export_all_containers,
 )
+from src.utils import CE_BINARY
 
 mock_log_file_instance = MagicMock()
 mock_log_file_instance.path = "/fake/output/container_export.log"
@@ -163,7 +165,7 @@ class TestContainerExport(unittest.TestCase):
         mock_log_file = mock_log_file_instance
         mock_log_entry.assert_called_once_with(
             mock_log_file,
-            f"Error exporting container {container_id}",
+            f"Error exporting container {container_id} (exit 1): err",
         )
 
         self.assertEqual(result, [])
@@ -230,6 +232,222 @@ class TestContainerExport(unittest.TestCase):
         )
 
         self.assertEqual(result, [mock_output_file_1, mock_output_file_2])
+
+    @patch("src.container_export.create_task_result", return_value="encoded_result")
+    @patch("src.container_export.BlockDevice")
+    @patch("src.container_export.log_entry")
+    @patch("src.container_export.create_output_file")
+    @patch("src.container_export.telemetry")
+    @patch("src.container_export.get_input_files")
+    def test_container_export_no_mountpoints_umounts_once(
+        self,
+        mock_get_input_files,
+        mock_telemetry,
+        mock_create_output_file,
+        mock_log_entry,
+        mock_block_device_cls,
+        mock_create_task_result,
+    ):
+        """Ensures bd.umount() is called once via finally when mount() returns empty."""
+        mock_get_input_files.return_value = [
+            {"id": "disk.qcow2", "path": "/fake/disk.qcow2"}
+        ]
+        mock_create_output_file.return_value = self.log_file
+        mock_bd = mock_block_device_cls.return_value
+        mock_bd.mount.return_value = []
+
+        mock_task = MagicMock()
+        mock_task.request.id = "task-123"
+
+        result = container_export.__class__.run(
+            mock_task,
+            pipe_result=None,
+            input_files=[{"id": "disk.qcow2", "path": "/fake/disk.qcow2"}],
+            output_path=self.output_path,
+            workflow_id=self.workflow_id,
+            task_config={},
+        )
+
+        self.assertEqual(result, "encoded_result")
+        mock_bd.setup.assert_called_once_with()
+        mock_bd.mount.assert_called_once_with()
+        mock_bd.umount.assert_called_once_with()
+
+    @patch("src.container_export.create_task_result", return_value="encoded_result")
+    @patch("src.container_export.BlockDevice", side_effect=RuntimeError("bad image"))
+    @patch("src.container_export.log_entry")
+    @patch("src.container_export.create_output_file")
+    @patch("src.container_export.telemetry")
+    @patch("src.container_export.get_input_files")
+    def test_container_export_block_device_init_failure_guards_umount(
+        self,
+        mock_get_input_files,
+        mock_telemetry,
+        mock_create_output_file,
+        mock_log_entry,
+        mock_block_device_cls,
+        mock_create_task_result,
+    ):
+        """Ensures finally block guards bd.umount() when BlockDevice init raises."""
+        mock_get_input_files.return_value = [
+            {"id": "disk.qcow2", "path": "/fake/disk.qcow2"}
+        ]
+        mock_create_output_file.return_value = self.log_file
+
+        mock_task = MagicMock()
+        mock_task.request.id = "task-123"
+
+        result = container_export.__class__.run(
+            mock_task,
+            pipe_result=None,
+            input_files=[{"id": "disk.qcow2", "path": "/fake/disk.qcow2"}],
+            output_path=self.output_path,
+            workflow_id=self.workflow_id,
+            task_config={},
+        )
+
+        self.assertEqual(result, "encoded_result")
+        mock_create_task_result.assert_called_once()
+
+    @patch("src.container_export.logger")
+    @patch("src.container_export.os.path.join")
+    @patch("src.container_export.os.mkdir")
+    @patch("src.container_export.os.listdir", return_value=[])
+    @patch("src.container_export.subprocess.run")
+    @patch("src.container_export.shutil.rmtree")
+    def test_export_container_places_flags_before_positional_args(
+        self,
+        _mock_rmtree,
+        mock_subprocess_run,
+        _mock_listdir,
+        _mock_mkdir,
+        mock_os_path_join,
+        _mock_logger,
+    ):
+        """Places --image and --archive before container_id and output dir."""
+        mock_os_path_join.return_value = "/fake/output/container_export_dir"
+        mock_subprocess_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
+
+        export_container(
+            self.input_file,
+            self.output_path,
+            self.log_file,
+            self.disk_mount_dir,
+            self.container_id,
+            {"export_image": False, "export_archive": True},
+        )
+
+        mock_subprocess_run.assert_called_once_with(
+            [
+                CE_BINARY,
+                "--support-container-data",
+                "/opt/container-explorer/etc/supportcontainer.yaml",
+                "--image-root",
+                self.disk_mount_dir,
+                "export",
+                "--archive",
+                self.container_id,
+                "/fake/output/container_export_dir",
+            ],
+            capture_output=True,
+            check=False,
+            text=True,
+        )
+
+    @patch("src.container_export.logger")
+    @patch("src.container_export.os.path.join")
+    @patch("src.container_export.os.mkdir")
+    @patch("src.container_export.os.listdir", return_value=[])
+    @patch("src.container_export.subprocess.run")
+    @patch("src.container_export.shutil.rmtree")
+    def test_export_container_defaults_to_image_before_positional_args(
+        self,
+        _mock_rmtree,
+        mock_subprocess_run,
+        _mock_listdir,
+        _mock_mkdir,
+        mock_os_path_join,
+        _mock_logger,
+    ):
+        """Defaults to --image before positional args when no export type is chosen."""
+        mock_os_path_join.return_value = "/fake/output/container_export_dir"
+        mock_subprocess_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
+
+        export_container(
+            self.input_file,
+            self.output_path,
+            self.log_file,
+            self.disk_mount_dir,
+            self.container_id,
+            {},
+        )
+
+        mock_subprocess_run.assert_called_once_with(
+            [
+                CE_BINARY,
+                "--support-container-data",
+                "/opt/container-explorer/etc/supportcontainer.yaml",
+                "--image-root",
+                self.disk_mount_dir,
+                "export",
+                "--image",
+                self.container_id,
+                "/fake/output/container_export_dir",
+            ],
+            capture_output=True,
+            check=False,
+            text=True,
+        )
+
+    @patch("src.container_export.logger")
+    @patch("src.container_export.os.path.join")
+    @patch("src.container_export.os.mkdir")
+    @patch("src.container_export.os.listdir", return_value=[])
+    @patch("src.container_export.subprocess.run")
+    @patch("src.container_export.shutil.rmtree")
+    def test_export_all_containers_places_flags_before_output_dir(
+        self,
+        _mock_rmtree,
+        mock_subprocess_run,
+        _mock_listdir,
+        _mock_mkdir,
+        mock_os_path_join,
+        _mock_logger,
+    ):
+        """Places --archive and --filter before output dir in export --all."""
+        mock_os_path_join.return_value = "/fake/output/container_export_dir"
+        mock_subprocess_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
+
+        export_all_containers(
+            self.input_file,
+            self.output_path,
+            self.log_file,
+            self.disk_mount_dir,
+            {
+                "export_image": False,
+                "export_archive": True,
+                "filter": "io.kubernetes.pod.namespace=appspace",
+            },
+        )
+
+        mock_subprocess_run.assert_called_once_with(
+            [
+                CE_BINARY,
+                "--support-container-data",
+                "/opt/container-explorer/etc/supportcontainer.yaml",
+                "--image-root",
+                self.disk_mount_dir,
+                "export",
+                "--all",
+                "--archive",
+                "--filter",
+                "io.kubernetes.pod.namespace=appspace",
+                "/fake/output/container_export_dir",
+            ],
+            capture_output=True,
+            check=False,
+            text=True,
+        )
 
 
 if __name__ == "__main__":

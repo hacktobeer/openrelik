@@ -14,7 +14,7 @@
 import uuid as uuid_module
 from typing import TYPE_CHECKING, List, Optional
 
-from sqlalchemy import UUID, Column, ForeignKey, Table, UnicodeText, Enum
+from sqlalchemy import UUID, Column, ForeignKey, Index, Table, UnicodeText, Enum
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from ..database import BaseModel
@@ -33,6 +33,7 @@ group_user_association_table = Table(
     BaseModel.metadata,
     Column("group_id", ForeignKey("group.id"), primary_key=True),
     Column("user_id", ForeignKey("user.id"), primary_key=True),
+    Index("ix_group_user_association_table_user_id", "user_id"),
 )
 
 
@@ -47,8 +48,12 @@ class Group(BaseModel):
     """
 
     name: Mapped[str] = mapped_column(UnicodeText, unique=True, index=True)
-    description: Mapped[Optional[str]] = mapped_column(UnicodeText, unique=False, index=False)
-    uuid: Mapped[uuid_module.UUID] = mapped_column(UUID(as_uuid=True), unique=True, index=True)
+    description: Mapped[Optional[str]] = mapped_column(
+        UnicodeText, unique=False, index=False
+    )
+    uuid: Mapped[uuid_module.UUID] = mapped_column(
+        UUID(as_uuid=True), unique=True, index=True
+    )
     users: Mapped[List["User"]] = relationship(
         secondary=group_user_association_table,
         back_populates="groups",
@@ -63,12 +68,21 @@ class GroupRole(BaseModel):
         role (Role): The role of the group.
     """
 
+    __table_args__ = (
+        Index("ix_grouprole_group_id_folder_id", "group_id", "folder_id"),
+        Index("ix_grouprole_group_id_file_id", "group_id", "file_id"),
+        Index("ix_grouprole_folder_id", "folder_id"),
+        Index("ix_grouprole_file_id", "file_id"),
+    )
+
     role: Mapped[Role] = mapped_column(Enum(Role), nullable=False)
 
     # Relationships
     group_id: Mapped[int] = mapped_column(ForeignKey("group.id"))
     group: Mapped["Group"] = relationship(back_populates="group_roles")
-    folder_id: Mapped[Optional[int]] = mapped_column(ForeignKey("folder.id"), nullable=True)
+    folder_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("folder.id"), nullable=True
+    )
     folder: Mapped[Optional["Folder"]] = relationship(back_populates="group_roles")
     file_id: Mapped[Optional[int]] = mapped_column(ForeignKey("file.id"), nullable=True)
     file: Mapped[Optional["File"]] = relationship(back_populates="group_roles")

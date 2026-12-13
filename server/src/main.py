@@ -19,10 +19,12 @@ from celery.app import Celery
 from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from openrelik_common import telemetry
+from openrelik_common.celery_utils import configure_celery_app
 from sqlalchemy import not_, or_, text
 from sqlalchemy.exc import ProgrammingError
 from starlette.middleware.sessions import SessionMiddleware
 
+from api.v1 import annotations as annotations_v1
 from api.v1 import configs as configs_v1
 from api.v1 import files as files_v1
 from api.v1 import folders as folders_v1
@@ -169,6 +171,15 @@ api_v1.include_router(
     ],
 )
 api_v1.include_router(
+    annotations_v1.router,
+    prefix="/files",
+    tags=["annotations"],
+    dependencies=[
+        Depends(common_auth.get_current_active_user),
+        Depends(common_auth.verify_csrf),
+    ],
+)
+api_v1.include_router(
     folders_v1.router,
     prefix="/folders",
     tags=["folders"],
@@ -217,6 +228,6 @@ api_v1.include_router(
 # Setup the queues. This function take all registered tasks on the celery task queue
 # and generate the task queue config automatically.
 redis_url = os.getenv("REDIS_URL")
-celery = Celery(broker=redis_url, backend=redis_url)
+celery = configure_celery_app(Celery(broker=redis_url, backend=redis_url))
 telemetry.instrument_fast_api(api_v1, excluded_urls='/files/*/download_stream,/files/*/download,/files/upload')
 celery_utils.update_task_queues(celery)

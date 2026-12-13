@@ -7,7 +7,8 @@ Instructions for coding agents working in the OpenRelik monorepo.
 | Directory          | What                                  |
 | ------------------ | ------------------------------------- |
 | server             | API, mediator, metrics, migrations    |
-| web/sunstone       | web UI, codename sunstone             |
+| web/runestone      | default web UI, codename runestone    |
+| web/sunstone       | legacy web UI, codename sunstone      |
 | workers            | task workers                          |
 | mcp                | MCP server                            |
 | libs/common        | shared Python library                 |
@@ -18,9 +19,9 @@ Instructions for coding agents working in the OpenRelik monorepo.
 | dev                | dev process, its artifacts, ./devctl  |
 
 Components with their own commands and conventions have an `AGENTS.md` of their own;
-read it before changing code there: `server/AGENTS.md`, `web/sunstone/AGENTS.md`,
-`workers/AGENTS.md`. It adds to this file; where they disagree, the component's
-file wins.
+read it before changing code there: `server/AGENTS.md`, `web/runestone/AGENTS.md`,
+`web/sunstone/AGENTS.md`, `workers/AGENTS.md`. It adds to this file; where they disagree,
+the component's file wins.
 
 For the other directories:
 - `libs/*` and `dev/tools/devctl/`: run tests with `uv run pytest` in that directory.
@@ -52,8 +53,11 @@ API at http://localhost:8710; each worktree gets its own port slot (`3001`/`8711
 ## Development process
 
 See `dev/README.md`. Document templates live in `dev/templates/`,
-and skills for the steps agents help with (`idea`, `research`, `design`, `adr`,
-`spec`, `implement`, `review`, `humanize`, `release`) in `.agents/skills/`.
+and skills for the steps agents help with (`relik-idea`, `relik-research`,
+`relik-design`, `relik-adr`, `relik-spec`, `relik-implement`, `relik-review`,
+`relik-triage`, `relik-humanize`, `relik-release`) in `.agents/skills/`. Use these
+`relik-*` skills for OpenRelik workflow steps unless the user explicitly invokes
+another skill.
 
 ### Rules
 
@@ -67,7 +71,7 @@ and skills for the steps agents help with (`idea`, `research`, `design`, `adr`,
 - Publishing to GitHub (issues, PRs, comments) needs the user's explicit go-ahead.
 - What you publish (issues, PRs, comments, commit messages) is model, provider and
   harness agnostic: no "Generated with" lines, co-author trailers, or tool names.
-  Follow the humanize standard (`.agents/skills/humanize/SKILL.md`): write plain, direct
+  Follow the `relik-humanize` standard (`.agents/skills/relik-humanize/SKILL.md`): write plain, direct
   engineering prose without AI tells (no stock filler like "crucial" or "robust", no
   staged contrasts, no forced triads, no bold-label spam on bullets, and no conversational
   chat wrappers).
@@ -76,4 +80,6 @@ and skills for the steps agents help with (`idea`, `research`, `design`, `adr`,
   `spec/<slug>`). Refer to the issue in commits and PRs (`Refs #123`, and `Closes #123`
   on the code PR). A bugfix needs a failing regression test first and a commit message
   stating the symptom, the cause, and the fix.
+- Keep implementations simple and avoid being overly defensive. Don't add unnecessary
+  complexity or speculative guards for unlikely edge cases.
 - Follow the `AGENTS.md` of the component you change, if it has one.

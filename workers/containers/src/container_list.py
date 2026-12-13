@@ -123,6 +123,7 @@ def container_list(
         input_file_id: str = input_file.get("id", "")
         input_file_path: str = input_file.get("path", "")
 
+        bd: BlockDevice | None = None
         try:
             bd = BlockDevice(input_file_path, max_mountpath_size=11)
             bd.setup()
@@ -130,10 +131,6 @@ def container_list(
             mountpoints: list[str] = bd.mount()
             if not mountpoints:
                 logger.info("No mountpoints returned for disk %s", input_file_id)
-                logger.info("Unmounting the disk %s", input_file_id)
-
-                bd.umount()
-
                 # Skipping current input_file.
                 continue
 
@@ -166,9 +163,10 @@ def container_list(
         except RuntimeError:
             logger.error("Encountered unexpected error while processing disk %s", input_file_id)
         finally:
-            logger.debug("Unmounting disk %s", input_file_id)
             log_entry(log_file, f"Done processing {input_file.get('path', '')}")
-            bd.umount()
+            if bd:
+                logger.debug("Unmounting disk %s", input_file_id)
+                bd.umount()
 
         logger.debug("Completed processing %d input disks", len(input_files))
 
@@ -266,49 +264,38 @@ def list_containers(
 
     containers_info: list[dict] = []
 
-    containerd_output_file: OutputFile = create_output_file(
-        temp_dir,
-        display_name="containerd_container_list",
-        extension="json",
-        source_file_id=input_file.get("id"),
-    )
+    try:
+        temp_output_file: OutputFile = create_output_file(
+            temp_dir,
+            display_name="container_list",
+            extension="json",
+            source_file_id=input_file.get("id"),
+        )
 
-    _list_containerd_containers(mountpoint, containerd_output_file.path)
+        _list_containers(mountpoint, temp_output_file.path)
 
-    containerd_containers_info: list[dict[str, Any]] = _read_json_file(containerd_output_file.path)
-    if containerd_containers_info:
-        containers_info.extend(containerd_containers_info)
+        discovered_containers: list[dict[str, Any]] = _read_json_file(
+            temp_output_file.path
+        )
+        if discovered_containers:
+            containers_info.extend(discovered_containers)
 
-    docker_output_file: OutputFile = create_output_file(
-        temp_dir,
-        display_name="docker_container_list",
-        extension="json",
-        source_file_id=input_file.get("id"),
-    )
-
-    _list_docker_containers(mountpoint, docker_output_file.path)
-
-    docker_containers_info: list[dict[str, Any]] = _read_json_file(docker_output_file.path)
-    if docker_containers_info:
-        containers_info.extend(docker_containers_info)
-
-    output_file: OutputFile = create_output_file(
-        output_path,
-        display_name="container_list",
-        extension="json",
-        source_file_id=input_file.get("id"),
-    )
-    _write_json_file(output_file.path, containers_info)
-
-    # Cleanup
-    if os.path.exists(temp_dir):
-        shutil.rmtree(temp_dir)
+        output_file: OutputFile = create_output_file(
+            output_path,
+            display_name="container_list",
+            extension="json",
+            source_file_id=input_file.get("id"),
+        )
+        _write_json_file(output_file.path, containers_info)
+    finally:
+        if os.path.exists(temp_dir):
+            shutil.rmtree(temp_dir)
 
     return output_file
 
 
-def _list_containerd_containers(mountpoint: str, container_output_file: str) -> None:
-    """List containerd containers and save to output file."""
+def _list_containers(mountpoint: str, container_output_file: str) -> None:
+    """List containers across all runtimes and save to output file."""
     command: list[str] = [
         CE_BINARY,
         "--image-root",
@@ -321,45 +308,20 @@ def _list_containerd_containers(mountpoint: str, container_output_file: str) -> 
         "containers",
     ]
 
-    try:
-        logger.debug("Running container explorer command: %s", " ".join(command))
-        process: subprocess.CompletedProcess[str] = subprocess.run(
-            command, capture_output=True, check=False, text=True
+    logger.debug("Running container explorer command: %s", " ".join(command))
+    process: subprocess.CompletedProcess[str] = subprocess.run(
+        command, capture_output=True, check=False, text=True
+    )
+    if process.returncode == 0:
+        logger.debug("Successfully listed containers at %s", mountpoint)
+    else:
+        details = (process.stderr or process.stdout or "").strip()
+        logger.error(
+            "Container explorer failed listing containers at %s (exit %d): %s",
+            mountpoint,
+            process.returncode,
+            details,
         )
-        if process.returncode == 0:
-            logger.debug("Successfully listed containerd containers at %s", mountpoint)
-        else:
-            logger.error("Container explorer failed listing containers at %s", mountpoint)
-    except subprocess.CalledProcessError as err:
-        logger.debug("Error running container explorer process: %s", str(err))
-
-
-def _list_docker_containers(mountpoint: str, container_output_file: str) -> None:
-    """List Docker containers and save to output file."""
-    command: list[str] = [
-        CE_BINARY,
-        "--docker-managed",
-        "--image-root",
-        mountpoint,
-        "--output-file",
-        container_output_file,
-        "--output",
-        "json",
-        "list",
-        "containers",
-    ]
-
-    try:
-        logger.debug("Running container explorer command: %s", " ".join(command))
-        process: subprocess.CompletedProcess[str] = subprocess.run(
-            command, capture_output=True, check=False, text=True
-        )
-        if process.returncode == 0:
-            logger.debug("Successfully listed Docker containers at %s", mountpoint)
-        else:
-            logger.error("Container explorer failed listing containers at %s", mountpoint)
-    except subprocess.CalledProcessError as err:
-        logger.debug("Error running container explorer process: %s", str(err))
 
 
 def _read_json_file(path: str) -> list[dict]:

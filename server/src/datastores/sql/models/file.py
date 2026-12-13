@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from datetime import datetime
 import os
 import uuid as uuid_module
 from typing import TYPE_CHECKING, List, Optional
@@ -19,13 +20,18 @@ from typing import TYPE_CHECKING, List, Optional
 from sqlalchemy import (
     UUID,
     BigInteger,
+    CheckConstraint,
     Column,
+    DateTime,
     ForeignKey,
+    Index,
     Integer,
     Table,
     Unicode,
     UnicodeText,
+    and_,
     event,
+    text,
 )
 from sqlalchemy.ext.hybrid import hybrid_property
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -50,6 +56,7 @@ file_workflow_association_table = Table(
     BaseModel.metadata,
     Column("file_id", ForeignKey("file.id"), primary_key=True),
     Column("workflow_id", ForeignKey("workflow.id"), primary_key=True),
+    Index("ix_file_workflow_association_table_workflow_id", "workflow_id"),
 )
 
 # Many to many relationship for File and Task, where a File can be an input to many
@@ -59,6 +66,7 @@ file_task_input_association_table = Table(
     BaseModel.metadata,
     Column("task_id", ForeignKey("task.id"), primary_key=True),
     Column("file_id", ForeignKey("file.id"), primary_key=True),
+    Index("ix_file_task_input_association_file_id", "file_id"),
 )
 
 
@@ -90,6 +98,18 @@ class File(BaseModel):
         summaries (List[FileSummary]): The summaries of the file.
     """
 
+    __table_args__ = (
+        Index(
+            "ix_file_folder_id_active",
+            "folder_id",
+            postgresql_where=text("NOT is_deleted"),
+            sqlite_where=text("NOT is_deleted"),
+        ),
+        Index("ix_file_task_output_id", "task_output_id"),
+        Index("ix_file_uuid", "uuid"),
+        Index("ix_file_source_file_id", "source_file_id"),
+    )
+
     display_name: Mapped[Optional[str]] = mapped_column(UnicodeText, index=True)
     description: Mapped[Optional[str]] = mapped_column(UnicodeText, index=False)
     uuid: Mapped[uuid_module.UUID] = mapped_column(UUID(as_uuid=True))
@@ -113,7 +133,9 @@ class File(BaseModel):
     # stored. The name is used to lookup the storage provider configuration, which contains the
     # mount point. There is always a default storage provider, which is used if no other provider
     # is specified.
-    storage_provider: Mapped[str] = mapped_column(UnicodeText, index=True, nullable=True)
+    storage_provider: Mapped[str] = mapped_column(
+        UnicodeText, index=True, nullable=True
+    )
     storage_key: Mapped[Optional[str]] = mapped_column(UnicodeText, index=True)
 
     # Relationships
@@ -150,6 +172,10 @@ class File(BaseModel):
     )
 
     chats: Mapped[List["FileChat"]] = relationship(
+        back_populates="file", cascade="all, delete-orphan"
+    )
+
+    annotations: Mapped[List["FileAnnotation"]] = relationship(
         back_populates="file", cascade="all, delete-orphan"
     )
 
@@ -190,7 +216,9 @@ class File(BaseModel):
             ValueError: If no storage provider is configured or no storage key is set for the file.
         """
         full_path = None
-        storage_provider_configs = config.get("server", {}).get("storage", {}).get("providers", {})
+        storage_provider_configs = (
+            config.get("server", {}).get("storage", {}).get("providers", {})
+        )
 
         # If the file is stored in a different storage provider than the current folder, use that
         # provider to get the path. The storage_key must be set in this case. This allows files to
@@ -259,6 +287,8 @@ class FileSummary(BaseModel):
         feedbacks (List[FileSummaryFeedback]): The feedbacks on the summary.
     """
 
+    __table_args__ = (Index("ix_filesummary_file_id", "file_id"),)
+
     summary: Mapped[str] = mapped_column(UnicodeText, index=False)
     runtime: Mapped[Optional[float]] = mapped_column(index=True)
     status_short: Mapped[Optional[str]] = mapped_column(UnicodeText, index=True)
@@ -310,13 +340,21 @@ class FileReport(BaseModel):
         markdown (str): The markdown content of the report.
     """
 
+    __table_args__ = (
+        Index("ix_filereport_task_id", "task_id"),
+        Index("ix_filereport_file_id", "file_id"),
+        Index("ix_filereport_content_file_id", "content_file_id"),
+    )
+
     summary: Mapped[str] = mapped_column(UnicodeText, index=False)
     priority: Mapped[int] = mapped_column(Integer, index=True)
     markdown: Mapped[str] = mapped_column(UnicodeText, index=False)
 
     # The file that this report is about.
     file_id: Mapped[int] = mapped_column(ForeignKey("file.id"))
-    file: Mapped["File"] = relationship(back_populates="reports", foreign_keys=[file_id])
+    file: Mapped["File"] = relationship(
+        back_populates="reports", foreign_keys=[file_id]
+    )
 
     # The task that created this report.
     task_id: Mapped[Optional[int]] = mapped_column(ForeignKey("task.id"))
@@ -345,6 +383,8 @@ class FileChat(BaseModel):
         file_id (int): The ID of the file associated with the chat.
         messages (List[FileChatMessage]): The messages in the chat.
     """
+
+    __table_args__ = (Index("ix_filechat_file_id", "file_id"),)
 
     title: Mapped[Optional[str]] = mapped_column(UnicodeText, index=True)
     system_instructions: Mapped[str] = mapped_column(UnicodeText, index=False)
@@ -486,7 +526,125 @@ class FileChatMessageFeedback(BaseModel, FeedbackMixin):
 
     # Relationships
     file_chat_message_id: Mapped[int] = mapped_column(ForeignKey("filechatmessage.id"))
-    file_chat_message: Mapped["FileChatMessage"] = relationship(back_populates="feedbacks")
+    file_chat_message: Mapped["FileChatMessage"] = relationship(
+        back_populates="feedbacks"
+    )
+
+
+class FileAnnotation(BaseModel):
+    """Represents a comment annotation anchored to a selection in a file.
+
+    Attributes:
+        file_id (int): The ID of the annotated file.
+        user_id (int): The ID of the user who created the annotation.
+        anchor_kind (str): Selection coordinate kind ("line", "row", or "offset").
+        range_start (int): Inclusive start (1-based line/row, 0-based byte offset).
+        range_end (int): Inclusive end (>= range_start).
+        range_start_col (Optional[int]): Optional 1-based start caret column (line only).
+        range_end_col (Optional[int]): Optional 1-based end caret column (line only).
+        body (str): Plain-text comment body.
+        edited_at (Optional[datetime]): Set when the comment body is edited.
+    """
+
+    __table_args__ = (
+        Index(
+            "ix_fileannotation_file_id_active",
+            "file_id",
+            "anchor_kind",
+            "range_start",
+            postgresql_where=text("NOT is_deleted"),
+            sqlite_where=text("NOT is_deleted"),
+        ),
+        CheckConstraint(
+            "anchor_kind IN ('line', 'row', 'offset')",
+            name="ck_fileannotation_anchor_kind",
+        ),
+        CheckConstraint(
+            "range_end >= range_start",
+            name="ck_fileannotation_range_order",
+        ),
+        CheckConstraint(
+            "(anchor_kind = 'offset' AND range_start >= 0) "
+            "OR (anchor_kind IN ('line', 'row') AND range_start >= 1)",
+            name="ck_fileannotation_range_lower_bound",
+        ),
+        CheckConstraint(
+            "(range_start_col IS NULL) = (range_end_col IS NULL)",
+            name="ck_fileannotation_cols_paired",
+        ),
+        CheckConstraint(
+            "anchor_kind = 'line' OR range_start_col IS NULL",
+            name="ck_fileannotation_cols_line_only",
+        ),
+        CheckConstraint(
+            "range_start_col IS NULL OR (range_start_col >= 1 AND range_end_col >= 1)",
+            name="ck_fileannotation_cols_positive",
+        ),
+    )
+
+    file_id: Mapped[int] = mapped_column(ForeignKey("file.id"), index=True)
+    file: Mapped["File"] = relationship(back_populates="annotations")
+
+    user_id: Mapped[int] = mapped_column(ForeignKey("user.id"), index=True)
+    user: Mapped["User"] = relationship("User")
+
+    anchor_kind: Mapped[str] = mapped_column(Unicode(16), index=True)
+    range_start: Mapped[int] = mapped_column(BigInteger)
+    range_end: Mapped[int] = mapped_column(BigInteger)
+    range_start_col: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    range_end_col: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+
+    body: Mapped[str] = mapped_column(UnicodeText)
+    edited_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+    replies: Mapped[List["FileAnnotationReply"]] = relationship(
+        back_populates="annotation",
+        cascade="all, delete-orphan",
+        primaryjoin=lambda: and_(
+            FileAnnotation.id == FileAnnotationReply.annotation_id,
+            FileAnnotationReply.is_deleted == False,  # noqa: E712
+        ),
+        order_by=lambda: (
+            FileAnnotationReply.created_at.asc(),
+            FileAnnotationReply.id.asc(),
+        ),
+    )
+
+
+class FileAnnotationReply(BaseModel):
+    """Represents a threaded reply on a FileAnnotation.
+
+    Attributes:
+        annotation_id (int): The parent FileAnnotation ID.
+        user_id (int): The ID of the user who created the reply.
+        body (str): Plain-text reply body.
+        edited_at (Optional[datetime]): Set when the reply body is edited.
+    """
+
+    __table_args__ = (
+        Index(
+            "ix_fileannotationreply_annotation_id_active",
+            "annotation_id",
+            "created_at",
+            postgresql_where=text("NOT is_deleted"),
+            sqlite_where=text("NOT is_deleted"),
+        ),
+    )
+
+    annotation_id: Mapped[int] = mapped_column(
+        ForeignKey("fileannotation.id"), index=True
+    )
+    annotation: Mapped["FileAnnotation"] = relationship(back_populates="replies")
+
+    user_id: Mapped[int] = mapped_column(ForeignKey("user.id"), index=True)
+    user: Mapped["User"] = relationship("User")
+
+    body: Mapped[str] = mapped_column(UnicodeText)
+    edited_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
 
 
 # Delete file from the filesystem when the database row is deleted.

@@ -19,12 +19,14 @@ services:
 
   openrelik-ui:
     container_name: openrelik-ui
-    image: ghcr.io/openrelik/openrelik-ui:${OPENRELIK_UI_VERSION:-${OPENRELIK_VERSION}}
+    # Set OPENRELIK_UI_IMAGE in config.env to choose the UI image:
+    # openrelik-web-runestone (default: Runestone) or openrelik-web-sunstone (Sunstone).
+    image: ghcr.io/openrelik/${OPENRELIK_UI_IMAGE:-openrelik-web-runestone}:${OPENRELIK_UI_VERSION:-${OPENRELIK_VERSION}}
     restart: always
     environment:
       - OPENRELIK_SERVER_URL=${OPENRELIK_SERVER_URL}
       - OPENRELIK_API_VERSION=${OPENRELIK_API_VERSION}
-      - OPENRELIK_AUTH_METHODS=local  # Comma separated string of auth methods (e.g. local,google)
+      - OPENRELIK_AUTH_METHODS=${OPENRELIK_AUTH_METHODS:-local}  # Comma separated string of auth methods (e.g. local,google)
     ports:
       - 127.0.0.1:8711:8711
 

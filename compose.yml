@@ -143,39 +143,76 @@ services:
       postgres:
         condition: service_healthy
 
-  # Vite dev server. The browser talks to the API directly at http://localhost:8710.
-  web-sunstone:
+  # Vite dev server for Runestone UI (default). The browser talks to the API directly at http://localhost:8710.
+  # To run Sunstone instead, comment out web-runestone and uncomment web-sunstone below.
+  web-runestone:
     build:
-      context: ./web/sunstone
+      context: ./web/runestone
       dockerfile_inline: |
         FROM node:22-bookworm-slim
         WORKDIR /app
-        COPY package.json yarn.lock ./
-        RUN yarn install --frozen-lockfile
+        COPY package.json package-lock.json ./
+        RUN npm ci
         COPY . .
     develop:
       watch:
         - action: rebuild
-          path: ./web/sunstone/package.json
+          path: ./web/runestone/package.json
         - action: rebuild
-          path: ./web/sunstone/yarn.lock
+          path: ./web/runestone/package-lock.json
     restart: always
     environment:
       VITE_OPENRELIK_SERVER_URL: http://localhost:${API_PORT:-8710}
+      VITE_OPENRELIK_AUTH_METHODS: ${OPENRELIK_AUTH_METHODS:-local}
     volumes:
       # Vite reloads mounted source changes itself (HMR).
-      - ./web/sunstone:/app
+      - ./web/runestone:/app
       # The image's packages, kept in a volume so that a node_modules on the
       # host (built for macOS) never shadows them.
       - /app/node_modules
     ports:
-      - 127.0.0.1:${UI_PORT:-3000}:3000
-    # yarn install updates the node_modules volume after a dependency change;
+      - 127.0.0.1:${UI_PORT:-3000}:5173
+    # npm ci updates the node_modules volume after a dependency change;
     # it's a no-op when nothing changed.
     command:
       - sh
       - -c
-      - yarn install --frozen-lockfile --silent && exec yarn run dev --host 0.0.0.0
+      - npm ci --silent && exec npm run dev -- --host 0.0.0.0
+
+  # Optional: Sunstone UI (legacy). Comment out web-runestone above and uncomment this service to run it.
+  # web-sunstone:
+  #   build:
+  #     context: ./web/sunstone
+  #     dockerfile_inline: |
+  #       FROM node:22-bookworm-slim
+  #       WORKDIR /app
+  #       COPY package.json yarn.lock ./
+  #       RUN yarn install --frozen-lockfile
+  #       COPY . .
+  #   develop:
+  #     watch:
+  #       - action: rebuild
+  #         path: ./web/sunstone/package.json
+  #       - action: rebuild
+  #         path: ./web/sunstone/yarn.lock
+  #   restart: always
+  #   environment:
+  #     VITE_OPENRELIK_SERVER_URL: http://localhost:${API_PORT:-8710}
+  #     VITE_OPENRELIK_AUTH_METHODS: ${OPENRELIK_AUTH_METHODS:-local}
+  #   volumes:
+  #     # Vite reloads mounted source changes itself (HMR).
+  #     - ./web/sunstone:/app
+  #     # The image's packages, kept in a volume so that a node_modules on the
+  #     # host (built for macOS) never shadows them.
+  #     - /app/node_modules
+  #   ports:
+  #     - 127.0.0.1:${UI_PORT:-3000}:3000
+  #   # yarn install updates the node_modules volume after a dependency change;
+  #   # it's a no-op when nothing changed.
+  #   command:
+  #     - sh
+  #     - -c
+  #     - yarn install --frozen-lockfile --silent && exec yarn run dev --host 0.0.0.0
 
   mediator:
     build:
@@ -429,6 +466,7 @@ services:
   worker-extraction:
     <<: *worker
     profiles: [workers, extraction]
+    privileged: true
     build:
       context: ./workers/extraction
       dockerfile: Dockerfile
@@ -441,6 +479,7 @@ services:
     volumes:
       - ./.dev-local/data:/usr/share/openrelik/data
       - ./workers/extraction/src:/openrelik/src:ro
+      - /dev:/dev
       - *lib-common
       - *lib-ai-common
       - *lib-worker-common
@@ -468,9 +507,17 @@ services:
       - *dev-reload
     command: "python /opt/openrelik-dev/reload.py /openrelik/src /opt/openrelik-libs -- celery --app=src.app worker --task-events --concurrency=4 --loglevel=INFO -Q openrelik-worker-capa"
 
+  # Runs natively (no platform: linux/amd64) because DuckDB ships arm64 wheels
+  # and its x86_64 wheel segfaults under QEMU emulation on Apple silicon.
   worker-duckdb:
-    <<: *worker
     profiles: [workers, duckdb]
+    restart: always
+    environment:
+      REDIS_URL: redis://redis:6379
+      PYTHONPATH: /opt/openrelik-libs
+    depends_on:
+      redis:
+        condition: service_healthy
     build:
       context: ./workers/duckdb
       dockerfile: Dockerfile
@@ -487,7 +534,7 @@ services:
       - *lib-ai-common
       - *lib-worker-common
       - *dev-reload
-    command: "python /opt/openrelik-dev/reload.py /openrelik/src /opt/openrelik-libs -- celery --app=src.app worker --task-events --concurrency=4 --loglevel=INFO -Q openrelik-worker-duckdb"
+    command: "python /opt/openrelik-dev/reload.py /openrelik/src /opt/openrelik-libs -- celery --app=src.app worker --task-events --concurrency=1 --loglevel=INFO -Q openrelik-worker-duckdb"
 
   worker-yara:
     <<: *worker

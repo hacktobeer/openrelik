@@ -32,11 +32,21 @@ name = "openrelik-gcp-importer"
 dockerfile = "server/src/importers/gcp/Dockerfile"
 context = "server"
 
-# The default web UI, under the codename-free name (see web/README.md).
+# Legacy standalone Sunstone image plus per-UI images (see web/README.md).
 [[platform]]
 name = "openrelik-ui"
 dockerfile = "web/sunstone/Dockerfile"
 context = "web/sunstone"
+
+[[platform]]
+name = "openrelik-web-sunstone"
+dockerfile = "web/sunstone/Dockerfile"
+context = "web/sunstone"
+
+[[platform]]
+name = "openrelik-web-runestone"
+dockerfile = "web/runestone/Dockerfile"
+context = "web/runestone"
 
 [[mcp]]
 name = "openrelik-mcp-server"

@@ -271,7 +271,11 @@ def download_file(
     """Downloads a file's contents based on its ID."""
     telemetry.add_attribute_to_current_span('file_id', file_id)
     file = get_file_from_db(db, file_id)
-    headers = {"Access-Control-Expose-Headers": "Content-Disposition"}
+    headers = {
+        "Access-Control-Expose-Headers": (
+            "Content-Disposition, Content-Range, Accept-Ranges"
+        )
+    }
     return FileResponse(
         path=file.path,
         filename=file.display_name,
@@ -323,7 +327,7 @@ def delete_file(
 # Upload file
 @router.post("/upload", status_code=status.HTTP_201_CREATED)
 @require_access(allowed_roles=[Role.EDITOR, Role.OWNER])
-async def upload_files(
+def upload_files(
     file: UploadFile = File(...),
     resumableChunkNumber: int = Query(...),
     resumableChunkSize: int | None = None,
@@ -387,11 +391,16 @@ async def upload_files(
 
     # Save the chunk to disk. If the chunk fails to save return a 503 error to signal to the client
     # to retry the chunk.
+    wrote_chunk = False
     try:
-        async with aiofiles.open(chunk_file_path, "wb") as fh:
-            while content := await file.read(4096000):  # Read 4MB chunks
-                await fh.write(content)
-                redis_client.sadd(redis_uploaded_chunks_key, resumableChunkNumber)
+        with open(chunk_file_path, "wb") as fh:
+            while content := file.file.read(4096000):  # Read 4MB chunks
+                fh.write(content)
+                wrote_chunk = True
+        # Mark the chunk uploaded only after the file is fully written and closed so a
+        # concurrent thread cannot start reassembling a partially written chunk.
+        if wrote_chunk:
+            redis_client.sadd(redis_uploaded_chunks_key, resumableChunkNumber)
     except Exception:
         redis_client.incr(redis_upload_retries_key, 1)
         raise HTTPException(status_code=503, detail="Failed to write chunk to disk")
@@ -406,8 +415,10 @@ async def upload_files(
     if not all_chunks_uploaded:
         return
 
-    # If all chunks have been successfully uploaded, remove the redis state keys.
-    redis_client.delete(redis_uploaded_chunks_key)
+    # Claim reassembly atomically: Redis DEL returns 1 only to the single thread that deletes
+    # the key, preventing duplicate reassembly when parallel chunks finish together.
+    if not redis_client.delete(redis_uploaded_chunks_key):
+        return
     redis_client.delete(redis_upload_retries_key)
 
     # If all chunks has been uploaded then assemble the complete file.
@@ -418,12 +429,12 @@ async def upload_files(
 
     chunks_to_remove = set()
     try:
-        async with aiofiles.open(output_path, "wb") as outfile:
+        with open(output_path, "wb") as outfile:
             for chunk_number in range(1, resumableTotalChunks + 1):
                 chunk_path = os.path.join(folder.path, f"{resumableIdentifier}.{chunk_number}")
-                async with aiofiles.open(chunk_path, "rb") as infile:
-                    while content := await infile.read(1024000):  # Read 1MB chunks
-                        await outfile.write(content)
+                with open(chunk_path, "rb") as infile:
+                    while content := infile.read(1024000):  # Read 1MB chunks
+                        outfile.write(content)
                 chunks_to_remove.add(chunk_path)
     except Exception:
         # If there is any error while writing the file, remove all chunks and return a 500 error.

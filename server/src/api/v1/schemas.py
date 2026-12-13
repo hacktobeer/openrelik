@@ -13,10 +13,10 @@
 # limitations under the License.
 
 from datetime import datetime
-from typing import List, Optional
+from typing import List, Literal, Optional
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, field_serializer
+from pydantic import BaseModel, ConfigDict, field_serializer, field_validator, model_validator
 
 
 def custom_uuid_encoder(uuid_object):
@@ -118,6 +118,7 @@ class UserSearchResponse(BaseSchema):
     display_name: str
     username: str
     profile_picture_url: Optional[str]
+    uuid: UUID
 
 
 class GroupCreate(BaseSchema):
@@ -184,6 +185,9 @@ class FolderResponseCompact(BaseSchema):
     workflows: Optional[List["WorkflowResponseCompact"]]
     selectable: Optional[bool] = False
     case_ref: Optional[str] = None
+    file_count: Optional[int] = None
+    folder_count: Optional[int] = None
+    is_empty: Optional[bool] = None
 
 
 class FolderListPaginatedResponse(BaseModel):
@@ -233,6 +237,7 @@ class FileCreate(BaseModel):
 class FileResponseCompact(BaseSchemaCompact):
     display_name: str
     filesize: int
+    original_path: Optional[str] = None
     uuid: UUID
     folder_id: int
     is_deleted: Optional[bool] = False
@@ -268,12 +273,14 @@ class FileResponseCompactList(BaseModel):
     id: Optional[int] = None
     display_name: str
     filesize: int
+    original_path: Optional[str] = None
     data_type: str
     magic_mime: Optional[str] = None
     user: UserResponseCompact
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
     is_deleted: Optional[bool] = False
+    annotation_count: int = 0
 
 
 class FileSummaryCreate(BaseModel):
@@ -344,6 +351,7 @@ class WorkflowStatus(BaseModel):
 class WorkflowInputFile(BaseSchemaCompact):
     display_name: str
     data_type: str
+    original_path: Optional[str] = None
 
 
 class WorkflowFolder(BaseSchemaCompact):
@@ -559,3 +567,205 @@ class SQLGenerateQueryResponse(BaseModel):
 
 class SQLSchemasResponse(BaseModel):
     schemas: dict
+
+
+class TaskqueueStatusSummary(BaseModel):
+    workers_online: int
+    workers_busy: int
+    workers_idle: int
+    slots_busy: int
+    slots_total: int
+    tasks_running: int
+    tasks_reserved: int
+    tasks_queued: int
+    tasks_waiting: int
+
+
+class QueueTaskStatus(BaseModel):
+    task_name: str
+    display_name: str
+    running: int
+    reserved: int
+    queued: int
+    waiting: int
+
+
+class QueueStatus(BaseModel):
+    name: str
+    is_internal: bool = False
+    workers_online: int
+    slots_busy: int
+    slots_total: int
+    running: int
+    reserved: int
+    queued: int
+    waiting: int
+    scan_truncated: bool = False
+    scan_limit: int
+    tasks: List[QueueTaskStatus] = []
+
+
+class WorkerStatus(BaseModel):
+    hostname: str
+    status: str
+    queues: List[str] = []
+    is_internal: bool = False
+    slots_busy: int
+    slots_total: int
+    reserved: int
+    processed: int
+    uptime: Optional[int] = None
+    prefetch_count: Optional[int] = None
+    registered_tasks: List[str] = []
+
+
+class TaskqueueStatusResponse(BaseModel):
+    collected_at: str
+    summary: TaskqueueStatusSummary
+    queues: List[QueueStatus] = []
+    workers: List[WorkerStatus] = []
+
+
+class ActiveWorkflowResponse(BaseModel):
+    id: int
+    display_name: str
+    folder_id: int
+    folder_display_name: str
+    user: UserResponseCompact
+    created_at: datetime
+    updated_at: datetime
+    tasks_total: int
+    tasks_done: int
+    tasks_running: int
+    tasks_queued: int
+    tasks_waiting: int
+    tasks_failed: int
+    tasks_skipped: int
+    elapsed_seconds: float
+    stall_reason: Optional[str] = None
+
+
+class StorageProviderStatus(BaseModel):
+    name: str
+    display_name: str
+    mode: str
+    is_default: bool = False
+    available: bool = True
+    total_bytes: Optional[int] = None
+    used_bytes: Optional[int] = None
+    free_bytes: Optional[int] = None
+    used_percent: Optional[float] = None
+    file_count: int = 0
+    file_bytes: int = 0
+
+
+class SystemStorageStatusResponse(BaseModel):
+    collected_at: str
+    files_count: int
+    files_total_bytes: int
+    deleted_unpurged_files_count: int
+    deleted_unpurged_bytes: int
+    folders_count: int
+    root_folders_count: int
+    workflows_count: int
+    storage_providers: List[StorageProviderStatus] = []
+
+
+# File annotation schemas
+ANNOTATION_BODY_MAX_LENGTH = 10_000
+
+
+def _validate_annotation_body(value: str) -> str:
+    stripped = value.strip()
+    if not stripped:
+        raise ValueError("Comment body cannot be empty.")
+    if len(stripped) > ANNOTATION_BODY_MAX_LENGTH:
+        raise ValueError(
+            f"Comment body cannot exceed {ANNOTATION_BODY_MAX_LENGTH} characters."
+        )
+    return stripped
+
+
+class FileAnnotationReplyCreateRequest(BaseModel):
+    body: str
+
+    @field_validator("body")
+    @classmethod
+    def validate_body(cls, value: str) -> str:
+        return _validate_annotation_body(value)
+
+
+class FileAnnotationReplyUpdateRequest(BaseModel):
+    body: str
+
+    @field_validator("body")
+    @classmethod
+    def validate_body(cls, value: str) -> str:
+        return _validate_annotation_body(value)
+
+
+class FileAnnotationReplyResponse(BaseSchema):
+    annotation_id: int
+    user_id: int
+    user: UserResponseCompact
+    body: str
+    edited_at: Optional[datetime] = None
+
+
+class FileAnnotationCreateRequest(BaseModel):
+    anchor_kind: Literal["line", "row", "offset"]
+    range_start: int
+    range_end: int
+    range_start_col: Optional[int] = None
+    range_end_col: Optional[int] = None
+    body: str
+
+    @field_validator("body")
+    @classmethod
+    def validate_body(cls, value: str) -> str:
+        return _validate_annotation_body(value)
+
+    @model_validator(mode="after")
+    def validate_anchor(self) -> "FileAnnotationCreateRequest":
+        min_start = 0 if self.anchor_kind == "offset" else 1
+        if self.range_start < min_start:
+            raise ValueError(f"range_start must be >= {min_start} for {self.anchor_kind}.")
+        if self.range_end < self.range_start:
+            raise ValueError("range_end must be >= range_start.")
+        has_start_col = self.range_start_col is not None
+        has_end_col = self.range_end_col is not None
+        if has_start_col != has_end_col:
+            raise ValueError("range_start_col and range_end_col must both be set or both omitted.")
+        if has_start_col:
+            if self.anchor_kind != "line":
+                raise ValueError("Column ranges are only valid for line annotations.")
+            if self.range_start_col < 1 or self.range_end_col < 1:
+                raise ValueError("Column positions must be >= 1.")
+            if self.range_start == self.range_end and self.range_end_col <= self.range_start_col:
+                raise ValueError(
+                    "range_end_col must be > range_start_col on a single-line text selection."
+                )
+        return self
+
+
+class FileAnnotationUpdateRequest(BaseModel):
+    body: str
+
+    @field_validator("body")
+    @classmethod
+    def validate_body(cls, value: str) -> str:
+        return _validate_annotation_body(value)
+
+
+class FileAnnotationResponse(BaseSchema):
+    file_id: int
+    user_id: int
+    user: UserResponseCompact
+    anchor_kind: Literal["line", "row", "offset"]
+    range_start: int
+    range_end: int
+    range_start_col: Optional[int] = None
+    range_end_col: Optional[int] = None
+    body: str
+    edited_at: Optional[datetime] = None
+    replies: List[FileAnnotationReplyResponse] = []

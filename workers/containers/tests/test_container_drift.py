@@ -16,17 +16,19 @@
 
 import json
 import os
+import subprocess
+import tempfile
 import unittest
 
 from typing import Any
-from unittest.mock import patch, MagicMock
+from unittest.mock import ANY, patch, MagicMock
 
 from src.container_drift import (
+    container_drift,
     create_task_report,
     _create_drift_output_files,
     run_container_drift,
-    _run_containerd_drift,
-    _run_docker_drift,
+    _run_drift,
     _run_container_explorer,
     _get_container_drift_data,
     _flattern_container_drift_data,
@@ -225,49 +227,44 @@ class TestContainerDrift(unittest.TestCase):
 
     @patch("src.container_drift.create_output_file")
     @patch("src.container_drift._run_container_explorer")
-    def test_run_docker_drift(
+    def test_run_drift(
         self, mock_run_container_explorer: MagicMock, mock_output_file: MagicMock
     ) -> None:
-        """Tests _run_docker_drift."""
+        """Tests _run_drift."""
         mountpoint: str = "/fake/mountpoint"
         temp_dir: str = "test_data"
-
-        mock_run_container_explorer.return_value = _get_container_drift_data(
-            os.path.join("test_data", "docker_drift.json")
-        )
-
-        data: list[dict[str, Any]] = _run_docker_drift(mountpoint, temp_dir)
-        self.assertEqual(len(data), 4)
-        self.assertListEqual(data, EXPECTED_DOCKER_DRIFT)
-
-    @patch("src.container_drift.create_output_file")
-    @patch("src.container_drift._run_container_explorer")
-    def test_run_containerd_drift(
-        self, mock_run_container_explorer: MagicMock, mock_output_file: MagicMock
-    ) -> None:
-        """Tests _run_docker_drift."""
-        mountpoint: str = "/fake/mountpoint"
-        temp_dir: str = "test_data"
+        mock_output_file.return_value.path = "test_data/container_drift.json"
 
         mock_run_container_explorer.return_value = _get_container_drift_data(
             os.path.join("test_data", "containerd_drift.json")
         )
 
-        data: list[dict[str, Any]] = _run_containerd_drift(mountpoint, temp_dir)
+        data: list[dict[str, Any]] = _run_drift(mountpoint, temp_dir)
+        mock_run_container_explorer.assert_called_once_with(
+            [
+                CE_BINARY,
+                "--image-root",
+                mountpoint,
+                "--output-file",
+                "test_data/container_drift.json",
+                "--output",
+                "json",
+                "drift",
+            ],
+            "test_data/container_drift.json",
+        )
         self.assertEqual(len(data), 3)
         self.assertListEqual(data, EXPECTED_CONTAINERD_DRIFT)
 
     @patch("src.container_drift.os.mkdir")
-    @patch("src.container_drift._run_containerd_drift")
-    @patch("src.container_drift._run_docker_drift")
+    @patch("src.container_drift._run_drift")
     @patch("src.container_drift.os.path.exists")
     @patch("src.container_drift.shutil.rmtree")
     def test_run_container_drift_success(
         self,
         mock_shutil_rmtree,
         mock_path_exists,
-        mock_run_docker_drift,
-        mock_run_containerd_drift,
+        mock_run_drift,
         mock_os_mkdir,
     ) -> None:
         """Tests run_container_drift."""
@@ -283,25 +280,21 @@ class TestContainerDrift(unittest.TestCase):
         log_file: MagicMock = MagicMock(spec=OutputFile)
         log_file.path = "/fake/log/path"
 
-        # Get _run_containerd_drift output
-        mock_run_containerd_drift.return_value = _get_container_drift_data(
+        mock_run_drift.return_value = _get_container_drift_data(
             os.path.join("test_data", "containerd_drift.json")
-        )
-        # Get _run_docker_drift output
-        mock_run_docker_drift.return_value = _get_container_drift_data(
-            os.path.join("test_data", "docker_drift.json")
-        )
+        ) + _get_container_drift_data(os.path.join("test_data", "docker_drift.json"))
 
         data: list[dict[str, Any]] = run_container_drift(
             input_file, output_path, log_file, mountpoint
         )
         self.assertEqual(len(data), 7)
         self.assertListEqual(data, EXPECTED_CONTAINERD_DRIFT + EXPECTED_DOCKER_DRIFT)
+        mock_run_drift.assert_called_once()
+        mock_shutil_rmtree.assert_called_once()
 
     @patch("src.container_drift.shutil.rmtree")
     @patch("src.container_drift.os.path.exists")
-    @patch("src.container_drift._run_docker_drift")
-    @patch("src.container_drift._run_containerd_drift")
+    @patch("src.container_drift._run_drift")
     @patch("src.container_drift.os.mkdir")
     @patch("src.container_drift.os.path.join")
     @patch("src.container_drift.uuid4")
@@ -310,14 +303,12 @@ class TestContainerDrift(unittest.TestCase):
         mock_uuid4: MagicMock,
         mock_os_path_join: MagicMock,
         mock_os_mkdir: MagicMock,
-        mocK_run_containerd_drift: MagicMock,
-        mock_run_docker_drift: MagicMock,
+        mock_run_drift: MagicMock,
         mock_os_path_exists: MagicMock,
-        mock_shutuil_rmtree: MagicMock,
+        mock_shutil_rmtree: MagicMock,
     ) -> None:
         """Tests run_container_drift with no data."""
-        mocK_run_containerd_drift.return_value = []
-        mock_run_docker_drift.return_value = []
+        mock_run_drift.return_value = []
         mock_os_path_exists.return_value = True
 
         input_file: dict[str, Any] = {
@@ -335,7 +326,7 @@ class TestContainerDrift(unittest.TestCase):
             input_file, output_path, log_file, mountpoint
         )
         self.assertListEqual(result, [])
-        mock_shutuil_rmtree.assert_called_once()
+        mock_shutil_rmtree.assert_called_once()
 
     def test_create_drift_output_files(self) -> None:
         """Tests _create_drift_output_files."""
@@ -373,6 +364,151 @@ class TestContainerDrift(unittest.TestCase):
 * 2 output files created
 * 7 files added, modified, or deleted"""
         self.assertEqual(str(report.to_markdown()), expected_markdown_report)
+
+    @patch("src.container_drift.create_task_result", return_value="encoded_result")
+    @patch("src.container_drift.BlockDevice")
+    @patch("src.container_drift.log_entry")
+    @patch("src.container_drift.create_output_file")
+    @patch("src.container_drift.telemetry")
+    @patch("src.container_drift.get_input_files")
+    def test_container_drift_no_mountpoints_umounts_once(
+        self,
+        mock_get_input_files: MagicMock,
+        mock_telemetry: MagicMock,
+        mock_create_output_file: MagicMock,
+        mock_log_entry: MagicMock,
+        mock_block_device_cls: MagicMock,
+        mock_create_task_result: MagicMock,
+    ) -> None:
+        """Ensures bd.umount() is called once via finally when mount() returns empty."""
+        mock_log_file = MagicMock(spec=OutputFile)
+        mock_log_file.to_dict.return_value = {"path": "/fake/output/container_drift.log"}
+        mock_create_output_file.return_value = mock_log_file
+        mock_get_input_files.return_value = [
+            {"id": "disk.qcow2", "path": "/fake/disk.qcow2"}
+        ]
+        mock_bd = mock_block_device_cls.return_value
+        mock_bd.mount.return_value = []
+
+        mock_task = MagicMock()
+        mock_task.request.id = "task-123"
+
+        result = container_drift.__class__.run(
+            mock_task,
+            pipe_result=None,
+            input_files=[{"id": "disk.qcow2", "path": "/fake/disk.qcow2"}],
+            output_path="/fake/output",
+            workflow_id="test_workflow_id",
+            task_config={},
+        )
+
+        self.assertEqual(result, "encoded_result")
+        mock_bd.setup.assert_called_once_with()
+        mock_bd.mount.assert_called_once_with()
+        mock_bd.umount.assert_called_once_with()
+
+    @patch("src.container_drift.create_task_result", return_value="encoded_result")
+    @patch("src.container_drift.BlockDevice", side_effect=RuntimeError("bad image"))
+    @patch("src.container_drift.log_entry")
+    @patch("src.container_drift.create_output_file")
+    @patch("src.container_drift.telemetry")
+    @patch("src.container_drift.get_input_files")
+    def test_container_drift_block_device_init_failure_guards_umount(
+        self,
+        mock_get_input_files: MagicMock,
+        mock_telemetry: MagicMock,
+        mock_create_output_file: MagicMock,
+        mock_log_entry: MagicMock,
+        mock_block_device_cls: MagicMock,
+        mock_create_task_result: MagicMock,
+    ) -> None:
+        """Ensures finally block guards bd.umount() when BlockDevice init raises."""
+        mock_log_file = MagicMock(spec=OutputFile)
+        mock_log_file.to_dict.return_value = {"path": "/fake/output/container_drift.log"}
+        mock_create_output_file.return_value = mock_log_file
+        mock_get_input_files.return_value = [
+            {"id": "disk.qcow2", "path": "/fake/disk.qcow2"}
+        ]
+
+        mock_task = MagicMock()
+        mock_task.request.id = "task-123"
+
+        result = container_drift.__class__.run(
+            mock_task,
+            pipe_result=None,
+            input_files=[{"id": "disk.qcow2", "path": "/fake/disk.qcow2"}],
+            output_path="/fake/output",
+            workflow_id="test_workflow_id",
+            task_config={},
+        )
+
+        self.assertEqual(result, "encoded_result")
+        mock_create_task_result.assert_called_once()
+
+    @patch("src.container_drift.subprocess.run")
+    def test_run_container_drift_invokes_ce_once_without_docker_managed(
+        self, mock_subprocess_run: MagicMock
+    ) -> None:
+        """Invokes ce drift once without removed --docker-managed flag."""
+        with open(
+            os.path.join("test_data", "containerd_drift.json"), "r", encoding="utf-8"
+        ) as fh:
+            sample_json = fh.read()
+
+        def write_output_file(command, **_kwargs):
+            out_idx = command.index("--output-file") + 1
+            with open(command[out_idx], "w", encoding="utf-8") as out_fh:
+                out_fh.write(sample_json)
+            return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+        mock_subprocess_run.side_effect = write_output_file
+
+        with tempfile.TemporaryDirectory() as output_path:
+            log_file = MagicMock(spec=OutputFile)
+            log_file.path = os.path.join(output_path, "container_drift.log")
+            data = run_container_drift(
+                {"path": "/fake/path", "id": "disk1.raw"},
+                output_path,
+                log_file,
+                "/fake/mountpoint",
+            )
+
+        mock_subprocess_run.assert_called_once_with(
+            [
+                CE_BINARY,
+                "--image-root",
+                "/fake/mountpoint",
+                "--output-file",
+                ANY,
+                "--output",
+                "json",
+                "drift",
+            ],
+            capture_output=True,
+            check=False,
+            text=True,
+        )
+        command = mock_subprocess_run.call_args.args[0]
+        self.assertNotIn("--docker-managed", command)
+        self.assertListEqual(data, EXPECTED_CONTAINERD_DRIFT)
+
+    @patch("src.container_drift.logger")
+    @patch("src.container_drift.subprocess.run")
+    def test_run_container_explorer_logs_exit_code_and_stdout_fallback(
+        self, mock_subprocess_run: MagicMock, mock_logger: MagicMock
+    ) -> None:
+        """Logs exit code and falls back to stdout when stderr is empty."""
+        mock_subprocess_run.return_value = subprocess.CompletedProcess(
+            [CE_BINARY], 2, stdout="level=error msg=boom\n", stderr=""
+        )
+
+        data = _run_container_explorer([CE_BINARY, "drift"], "/nonexistent.json")
+
+        self.assertEqual(data, [])
+        mock_logger.error.assert_called_once()
+        formatted = mock_logger.error.call_args.args[0] % mock_logger.error.call_args.args[1:]
+        self.assertIn("2", formatted)
+        self.assertIn("level=error msg=boom", formatted)
 
 
 if __name__ == "__main__":

@@ -20,6 +20,7 @@ from openrelik_common import telemetry
 from openrelik_common.logging import Logger
 from openrelik_worker_common.file_utils import create_output_file
 from openrelik_worker_common.mount_utils import BlockDevice
+from openrelik_worker_common.reporting import MarkdownTable, Priority, Report
 from openrelik_worker_common.task_utils import create_task_result, get_input_files
 
 from .app import celery
@@ -104,12 +105,14 @@ def extract_full_file_path_task(
     telemetry.add_attribute_to_current_span("task_config", task_config)
     telemetry.add_attribute_to_current_span("workflow_id", workflow_id)
 
+    failed_paths: list[tuple[str, str, str]] = []
     for input_file in input_files:
         input_file_path = input_file.get("path")
         if not input_file_path:
             logger.error("No path for the input file.")
             continue
 
+        image_name = input_file.get("display_name") or os.path.basename(input_file_path)
         logger.info(f"Processing disk image: {input_file_path}")
         bd = BlockDevice(image_path=input_file_path, min_partition_size=1)
 
@@ -119,12 +122,18 @@ def extract_full_file_path_task(
 
             if not mountpoints:
                 logger.warning(f"No mountpoints found for {input_file_path}")
+                failed_paths.extend(
+                    (image_name, requested_path, "no mountpoints found")
+                    for requested_path in file_paths
+                )
                 continue
 
             for requested_path in file_paths:
                 # requested_path might be absolute (e.g. /etc/ssh/sshd_config)
                 # Make sure it's parsed relative to mountpoint.
                 clean_path = requested_path.lstrip(os.path.sep)
+                handled = False
+                skip_reason: str | None = None
 
                 for mountpoint in mountpoints:
                     # Verify path and make sure no path traversal is possible. The requested path must be within the mountpoint.
@@ -141,7 +150,27 @@ def extract_full_file_path_task(
                             f"Path traversal attempt detected: {requested_path}"
                         )
 
+                    if os.path.islink(full_path):
+                        logger.warning(
+                            f"Skipping symlink {requested_path} in {mountpoint}"
+                        )
+                        skip_reason = "symlink skipped"
+                        continue
+
+                    real_full_path = os.path.realpath(full_path)
+                    real_mountpoint = os.path.realpath(mountpoint_abs)
+                    if (
+                        os.path.commonpath([real_mountpoint, real_full_path])
+                        != real_mountpoint
+                    ):
+                        logger.warning(
+                            f"Skipping path resolving outside mountpoint {mountpoint}: {requested_path}"
+                        )
+                        skip_reason = "resolves outside mountpoint"
+                        continue
+
                     if os.path.exists(full_path) and os.path.isfile(full_path):
+                        handled = True
                         logger.info(f"Extracting {requested_path} from {mountpoint}")
 
                         output_file = create_output_file(
@@ -158,19 +187,39 @@ def extract_full_file_path_task(
                             )
                             output_files.append(output_file.to_dict())
                         except Exception as e:
+                            failed_paths.append(
+                                (image_name, requested_path, f"copy failed: {e}")
+                            )
                             logger.error(
                                 f"Error copying file {full_path} to {output_file.path}: {e}"
                             )
                             continue
 
-        except Exception as e:
-            logger.error(f"Error processing disk image {input_file_path}: {e}")
+                if not handled:
+                    failed_paths.append(
+                        (image_name, requested_path, skip_reason or "not found")
+                    )
+
         finally:
             logger.info(f"Unmounting {input_file_path}")
             bd.umount()
+
+    task_report = None
+    if failed_paths:
+        report = Report("Extract files report")
+        report.summary = f"{len(failed_paths)} file(s) could not be extracted."
+        report.priority = Priority.MEDIUM
+        section = report.add_section()
+        section.add_header("Files not extracted")
+        table = MarkdownTable(["image", "path", "reason"])
+        for image_name, requested_path, reason in failed_paths:
+            table.add_row([image_name, requested_path, reason])
+        section.add_table(table)
+        task_report = report.to_dict()
 
     logger.info(f"Done {TASK_NAME} for workflow {workflow_id}")
     return create_task_result(
         output_files=output_files,
         workflow_id=workflow_id,
+        task_report=task_report,
     )

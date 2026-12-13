@@ -12,7 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from devctl import envfile, ui
+import pytest
+
+from devctl import envfile, stacks, ui
 from devctl.checkout import Repo, worktree_slug
 from devctl.docker import summarize
 from devctl.worktrees import TreeRow, tree
@@ -98,3 +100,28 @@ def test_tree_survives_duplicate_branches():
 
 def test_table_counts_tree_characters_as_one_column():
     assert ui.table([["A", "B"], ["└─> x", "y"]]) == "A      B\n└─> x  y"
+
+
+def test_stack_up_checks_ui_api_mcp_ports_only(tmp_path, monkeypatch):
+    repo = Repo(tmp_path)
+    wt = repo.worktree_dir("feature")
+    wt.mkdir(parents=True)
+    (wt / ".env").write_text(
+        "COMPOSE_PROJECT_NAME=openrelik-feature\nUI_PORT=3001\nAPI_PORT=8711\nMCP_PORT=7071\n"
+    )
+
+    checked_ports = []
+
+    def fake_port_holder(port: str):
+        checked_ports.append(port)
+        if port == "3001":
+            return ("other-ui", "openrelik-main")
+        return None
+
+    monkeypatch.setattr(stacks.docker, "ready", lambda: True)
+    monkeypatch.setattr(stacks.docker, "port_holder", fake_port_holder)
+
+    with pytest.raises(ui.DevError, match="port 3001 is already in use"):
+        stacks.up(repo, "feature")
+    assert checked_ports == ["3001"]
+    assert "3050" not in checked_ports

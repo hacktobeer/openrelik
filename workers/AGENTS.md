@@ -77,8 +77,6 @@ change the name, build context, `src` mount, `-Q openrelik-worker-<name>`, and a
 
 ## Known issues
 
-- `duckdb/src/tasks.py` is still the worker template (`TEMPLATEWORKERNAME`), so the
-  duckdb worker registers no usable task.
 - The Dockerfiles' `CMD` uses `--app=src.tasks`; the dev stack uses `src.app`.
 - New workers start from
   [openrelik-worker-template](https://github.com/openrelik/openrelik-worker-template)

@@ -185,14 +185,14 @@ def container_file_extraction(
 
         input_file_name: str = input_file.get("display_name", "unknown")
 
+        bd: BlockDevice | None = None
         try:
-            bd: BlockDevice = BlockDevice(image_path=input_file_path, max_mountpath_size=11)
+            bd = BlockDevice(image_path=input_file_path, max_mountpath_size=11)
             bd.setup()
 
             mountpoints: list[str] = bd.mount()
             if not mountpoints:
                 logger.info("No mountpoints returned for input file %s", input_file_name)
-                bd.umount()
                 continue
 
             for mountpoint in mountpoints:
@@ -228,8 +228,10 @@ def container_file_extraction(
             logger.error("Disk mounting error encountered: %s", str(e))
 
         finally:
-            logger.debug("Unmounting disk %s", input_file_path)
-            bd.umount()
+            log_entry(log_file, f"Done processing {input_file_path}")
+            if bd:
+                logger.debug("Unmounting disk %s", input_file_path)
+                bd.umount()
 
         logger.debug("Processing input %s completed", input_file_name)
     logger.debug("Completed processing %d input disks", len(input_files))
@@ -326,16 +328,8 @@ def run_container_file_extraction(
         os.mkdir(container_mount_dir)
         logger.debug("Created container mount directory %s", container_mount_dir)
 
-        container_namespace: str = containers[container_id].get("Namespace", "")
-        if not container_namespace:
-            logger.info(
-                "No defined container namespace for %s. Using default as the namespace",
-                container_id,
-            )
-            container_namespace = "default"
-
         ret_container_mount_dir: str | None = mount_container(
-            container_id, container_namespace, disk_mountpoint, container_mount_dir
+            container_id, disk_mountpoint, container_mount_dir
         )
         if not ret_container_mount_dir or ret_container_mount_dir != container_mount_dir:
             logger.error(

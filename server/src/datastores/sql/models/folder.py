@@ -59,7 +59,9 @@ class Folder(BaseModel):
 
     __table_args__ = (
         # A case reference can only be set on a root folder.
-        CheckConstraint("case_ref IS NULL OR parent_id IS NULL", name="ck_folder_case_ref_root"),
+        CheckConstraint(
+            "case_ref IS NULL OR parent_id IS NULL", name="ck_folder_case_ref_root"
+        ),
         # At most one folder per case, whichever client creates it. Deleted folders keep their
         # reference as a record, but don't hold it.
         Index(
@@ -69,6 +71,14 @@ class Folder(BaseModel):
             postgresql_where=text("NOT is_deleted"),
             sqlite_where=text("NOT is_deleted"),
         ),
+        Index(
+            "ix_folder_parent_id_active",
+            "parent_id",
+            postgresql_where=text("NOT is_deleted"),
+            sqlite_where=text("NOT is_deleted"),
+        ),
+        Index("ix_folder_user_id", "user_id"),
+        Index("ix_folder_parent_id", "parent_id"),
     )
 
     display_name: Mapped[str] = mapped_column(UnicodeText, index=True)
@@ -79,7 +89,9 @@ class Folder(BaseModel):
     # stored. The name is used to lookup the storage provider configuration, which contains the
     # mount point. Only root-level folders have this set; subfolders inherit the storage provider of
     # their top-level parent folder. This attribute is ignored for subfolders.
-    storage_provider: Mapped[str] = mapped_column(UnicodeText, index=True, nullable=True)
+    storage_provider: Mapped[str] = mapped_column(
+        UnicodeText, index=True, nullable=True
+    )
 
     # Root-level folders only: The case reference, in the normalized form of
     # datastores.sql.crud.folder.normalize_case_ref. See ix_folder_case_ref above.
@@ -141,12 +153,14 @@ class Folder(BaseModel):
                     provider_config = storage_provider_configs.get(storage_provider)
                     if provider_config:
                         base_path = provider_config.get("path")
-                
+
                 # This is a fallback for legacy root folders with no storage provider set.
                 # This relies on the server_default provider being set in the config which is part
                 # of the migration to the new config format.
                 if not base_path:
-                    default_provider = storage_provider_configs.get("server_default", {})
+                    default_provider = storage_provider_configs.get(
+                        "server_default", {}
+                    )
                     base_path = default_provider.get("path")
 
             # Fallback path for old config format. If no storage provider is set in the config, use
@@ -159,12 +173,12 @@ class Folder(BaseModel):
         # If the folder has a storage provider set, use it to determine the base path.
         # This allows any folder (root or subfolder) to be a "mount point" for a storage provider.
         if self.storage_provider:
-             base_storage_path = _get_root_base_path(self.storage_provider)
-             if not base_storage_path:
-                 raise ValueError(
-                     f"Storage provider '{self.storage_provider}' path not found in config."
-                 )
-             return os.path.join(base_storage_path, self.uuid.hex)
+            base_storage_path = _get_root_base_path(self.storage_provider)
+            if not base_storage_path:
+                raise ValueError(
+                    f"Storage provider '{self.storage_provider}' path not found in config."
+                )
+            return os.path.join(base_storage_path, self.uuid.hex)
 
         # If the folder is a root folder (no parent) and has no storage provider set,
         # use the default base storage path from the config.
@@ -179,7 +193,7 @@ class Folder(BaseModel):
 
     def get_effective_storage_provider(self):
         """Returns the effective storage provider for the folder.
-        
+
         This recursively traverses up the folder hierarchy to find the storage provider.
         If no provider is explicitly set on the folder or its ancestors, it returns
         the default provider (None or 'server_default' implicitly).
@@ -189,10 +203,10 @@ class Folder(BaseModel):
         """
         if self.storage_provider:
             return self.storage_provider
-        
+
         if self.parent:
             return self.parent.get_effective_storage_provider()
-        
+
         # If root and no provider, it uses the server default implicitly.
         # We return None to represent "inherited/default" which effectively maps
         # to the server_default in the config logic.
