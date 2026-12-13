@@ -15,14 +15,24 @@
 
 from __future__ import annotations
 
-import base64
-import binascii
 import posixpath
 import re
 import shlex
 from typing import Any
 
-from src.utils.models import AnalysisTarget, Finding, RiskLevel
+from src.utils.linux_heuristics import (
+    BASE64_CMD_PATTERN,
+    decode_inline_base64,
+    extract_executed_temp_path,
+    extract_executed_user_home_path,
+    extract_user_from_path,
+    has_download_cradle,
+    has_hidden_path,
+    has_obfuscated_command,
+    has_reverse_shell,
+)
+from src.utils.models import AnalysisTarget, Finding
+from src.utils.scoring_engine import with_evaluated_risk
 
 TECHNIQUE_ID: str = "T1543.002"
 
@@ -148,22 +158,6 @@ def _get_first(section: dict[str, list[str]], key: str) -> str | None:
     return None
 
 
-def _get_last(section: dict[str, list[str]], key: str) -> str | None:
-    """Retrieve the last value for key in section ignoring case.
-
-    Args:
-        section: Section dictionary mapping directive names to lists of values.
-        key: Directive name to look up.
-
-    Returns:
-        Last value for directive if present, or None.
-    """
-    for k, v in section.items():
-        if k.lower() == key.lower() and v:
-            return v[-1]
-    return None
-
-
 def _get_all(section: dict[str, list[str]], key: str) -> list[str]:
     """Retrieve all values for key in section ignoring case.
 
@@ -208,6 +202,10 @@ def extract_binary_and_script(exec_cmd: str) -> tuple[str, str | None]:
 
     if bin_name in INTERPRETER_NAMES and len(tokens) > 1:
         for t in tokens[1:]:
+            if t in ("-c", "-e", "-r") or (
+                t.startswith("-") and not t.startswith("--") and t.endswith(("c", "e"))
+            ):
+                break
             if t.startswith(("-", "+")):
                 continue
             if "/" in t or t.endswith((".sh", ".py", ".pl", ".rb", ".bin")):
@@ -217,78 +215,16 @@ def extract_binary_and_script(exec_cmd: str) -> tuple[str, str | None]:
     return (binary, script)
 
 
-def extract_and_decode_base64(cmd: str) -> str | None:
-    """Search for base64 encoded payload inside an exec command line and decode it.
-
-    Args:
-        cmd: Exec command line string.
-
-    Returns:
-        Decoded text string if base64 payload detected, or None.
-    """
-    patterns = [
-        r"(?:echo|printf)\s+['\"]?([A-Za-z0-9+/=]{8,})['\"]?\s*\|\s*base64",
-        r"base64\s+(?:-d|--decode)[^|;]*<<<['\"]?([A-Za-z0-9+/=]{8,})['\"]?",
-        r"base64\s+(?:-d|--decode)\s+['\"]?([A-Za-z0-9+/=]{8,})['\"]?",
-        r"['\"]([A-Za-z0-9+/=]{16,})['\"]\s*\|\s*base64",
-        r"(?:\s|^)['\"]?([A-Za-z0-9+/]{16,}={0,2})['\"]?(?:\s|$)",
-    ]
-    for pattern in patterns:
-        m = re.search(pattern, cmd, re.IGNORECASE)
-        if m:
-            b64_str = m.group(1).strip("'\"")
-            missing_padding = len(b64_str) % 4
-            if missing_padding:
-                b64_str += "=" * (4 - missing_padding)
-            try:
-                decoded_bytes = base64.b64decode(b64_str)
-                text = decoded_bytes.decode("utf-8", errors="replace")
-                if text and any(c.isprintable() for c in text):
-                    return text
-            except (ValueError, binascii.Error, UnicodeDecodeError):
-                continue
-    return None
-
-
 def _extract_user_from_path(path: str) -> str | None:
-    """Extract username from user unit path or user home directory path.
-
-    Args:
-        path: Path string to inspect.
-
-    Returns:
-        Extracted username string if found, or None.
-    """
+    """Extract username from user unit path or user home directory path."""
+    user = extract_user_from_path(path)
+    if user:
+        return user
     clean = path.replace("\\", "/")
-    if clean.startswith(("/root/", "/root")):
-        return "root"
-    m = re.match(r"^/home/([^/]+)/", clean)
-    if m:
-        return m.group(1)
     if clean.startswith("~"):
         user_part = clean[1:].split("/")[0]
         return user_part if user_part else None
     return None
-
-
-def _has_hidden_component(path: str) -> bool:
-    """Check if any directory segment or the filename itself is hidden.
-
-    Args:
-        path: Path string to test.
-
-    Returns:
-        True if any path segment starts with a dot, False otherwise.
-    """
-    clean = path.replace("\\", "/").strip()
-    parts = clean.split("/")
-    for p in parts:
-        if p.startswith(".") and p not in (".", ".."):
-            # Whitelist standard user configuration paths
-            if p == ".config":
-                continue
-            return True
-    return False
 
 
 def _check_suspicious_indicators(
@@ -299,6 +235,7 @@ def _check_suspicious_indicators(
     unit_user: str | None,
     lingering_users: set[str],
     target: AnalysisTarget,
+    symlink_target: str | None = None,
 ) -> tuple[list[str], str | None, str | None, str | None]:
     """Inspect unit properties and commands for suspicious indicators.
 
@@ -310,6 +247,7 @@ def _check_suspicious_indicators(
         unit_user: Target user associated with the unit.
         lingering_users: Set of usernames with systemd linger enabled.
         target: Forensic analysis target.
+        symlink_target: Resolved virtual target if the unit file is a symlink.
 
     Returns:
         Tuple of (flags, target_binary_path, target_binary_owner, decoded_payload).
@@ -318,6 +256,19 @@ def _check_suspicious_indicators(
     decoded_payload: str | None = None
     target_binary_path: str | None = None
     target_binary_owner: str | None = None
+
+    if symlink_target:
+        if is_system_unit and symlink_target.startswith("/home/"):
+            target_binary_owner = _extract_user_from_path(symlink_target) or "unknown"
+            target_binary_path = symlink_target
+            flags.append("SYSTEM_SERVICE_POINTS_TO_USER_HOME")
+            flags.append("NON_ROOT_USER_PATH")
+        if symlink_target.startswith(TMP_DEV_SHM_PREFIXES):
+            flags.append("EXEC_FROM_TMP_OR_DEV_SHM")
+            if not target_binary_path:
+                target_binary_path = symlink_target
+        if has_hidden_path(symlink_target, ignore_names={".config"}):
+            flags.append("HIDDEN_PATH_EXECUTION")
 
     # Check user unit & linger
     if is_user_unit:
@@ -352,19 +303,25 @@ def _check_suspicious_indicators(
                 flags.append("NON_ROOT_USER_PATH")
 
         # Execution from temporary or shared memory directories
-        if any(
-            t.startswith(TMP_DEV_SHM_PREFIXES)
-            for t in (binary, script, effective_path)
-            if t
-        ) or any(prefix in cmd for prefix in TMP_DEV_SHM_PREFIXES):
+        if (
+            any(
+                t.startswith(TMP_DEV_SHM_PREFIXES)
+                for t in (binary, script, effective_path)
+                if t
+            )
+            or extract_executed_temp_path(cmd) is not None
+        ):
             flags.append("EXEC_FROM_TMP_OR_DEV_SHM")
             if not target_binary_path:
                 target_binary_path = effective_path
 
         # Hidden path execution
         if (
-            (effective_path and _has_hidden_component(effective_path))
-            or _has_hidden_component(binary)
+            (
+                effective_path
+                and has_hidden_path(effective_path, ignore_names={".config"})
+            )
+            or has_hidden_path(binary, ignore_names={".config"})
             or posixpath.basename(path).startswith(".")
         ):
             flags.append("HIDDEN_PATH_EXECUTION")
@@ -384,33 +341,35 @@ def _check_suspicious_indicators(
         ):
             flags.append("SUSPICIOUS_SHELL_EXECUTION")
 
-        # Reverse shell detection
-        if (
-            "/dev/tcp/" in cmd
-            or "/dev/udp/" in cmd
-            or re.search(r"\bmkfifo\b", cmd)
-            or re.search(r"\b(?:nc|ncat|netcat)\s+.*-(?:[a-zA-Z]*e)\b", cmd)
-            or re.search(r"\bsocat\b.*exec:", cmd, re.IGNORECASE)
-            or ("socket.socket" in cmd and "connect" in cmd)
-        ):
+        # Reverse shell & download cradle detection
+        if has_reverse_shell(cmd) or ("socket.socket" in cmd and "connect" in cmd):
             flags.append("REVERSE_SHELL_PATTERN")
+        if has_download_cradle(cmd):
+            flags.append("DOWNLOAD_CRADLE")
 
-        # Base64 payload detection & decoding
-        if re.search(r"\bbase64\b", cmd) or (
-            re.search(r"[A-Za-z0-9+/]{20,}={0,2}", cmd) and "|" in cmd
-        ):
+        # Base64 payload detection & decoding (gated on decoder invocation)
+        if BASE64_CMD_PATTERN.search(cmd):
             flags.append("BASE64_PAYLOAD")
-            if not decoded_payload:
-                decoded_payload = extract_and_decode_base64(cmd)
+            dec = decode_inline_base64(cmd)
+            if dec:
+                if not decoded_payload:
+                    decoded_payload = dec
+                if has_reverse_shell(dec):
+                    flags.append("REVERSE_SHELL_PATTERN")
+                if has_download_cradle(dec):
+                    flags.append("DOWNLOAD_CRADLE")
+                dec_tmp = extract_executed_temp_path(dec)
+                if dec_tmp and "EXEC_FROM_TMP_OR_DEV_SHM" not in flags:
+                    flags.append("EXEC_FROM_TMP_OR_DEV_SHM")
+                if is_system_unit:
+                    dec_home = extract_executed_user_home_path(dec)
+                    if dec_home:
+                        target_binary_path, target_binary_owner = dec_home
+                        flags.append("SYSTEM_SERVICE_POINTS_TO_USER_HOME")
+                        flags.append("NON_ROOT_USER_PATH")
 
         # Obfuscated command detection
-        if (
-            "BASE64_PAYLOAD" in flags
-            or re.search(r"\\x[0-9a-fA-F]{2}", cmd)
-            or re.search(r"\\[0-7]{3}", cmd)
-            or re.search(r"\$\{IFS\}|\$IFS\b", cmd)
-            or re.search(r"\beval\s+", cmd)
-        ):
+        if "BASE64_PAYLOAD" in flags or has_obfuscated_command(cmd):
             flags.append("OBFUSCATED_COMMAND")
 
     deduped_flags = list(dict.fromkeys(flags))
@@ -446,43 +405,6 @@ def _determine_category(
     return "systemd_service"
 
 
-def _determine_risk_level(
-    flags: list[str],
-    is_system_unit: bool,
-) -> RiskLevel:
-    """Compute risk level from extracted flags and context.
-
-    Args:
-        flags: List of identified forensic flags.
-        is_system_unit: Whether unit executes under system context.
-
-    Returns:
-        RiskLevel enum value.
-    """
-    if (
-        "SYSTEM_SERVICE_POINTS_TO_USER_HOME" in flags
-        or "REVERSE_SHELL_PATTERN" in flags
-    ):
-        return RiskLevel.CRITICAL
-    if "EXEC_FROM_TMP_OR_DEV_SHM" in flags and is_system_unit:
-        return RiskLevel.CRITICAL
-    if "EXEC_FROM_TMP_OR_DEV_SHM" in flags:
-        return RiskLevel.HIGH
-    if any(
-        f in flags
-        for f in (
-            "BASE64_PAYLOAD",
-            "OBFUSCATED_COMMAND",
-            "HIDDEN_PATH_EXECUTION",
-            "SUSPICIOUS_SHELL_EXECUTION",
-        )
-    ):
-        return RiskLevel.HIGH
-    if "USER_LINGER_ENABLED" in flags:
-        return RiskLevel.MEDIUM
-    return RiskLevel.INFO
-
-
 def analyze_unit_file(
     target: AnalysisTarget,
     path: str,
@@ -498,9 +420,18 @@ def analyze_unit_file(
     Returns:
         Finding object if the unit file is parsed, or None if unreadable or empty.
     """
+    symlink_target = target.resolve_symlink(path)
+    if symlink_target == "/dev/null":
+        return None
     content = target.read_text(path)
     if content is None or not content.strip():
-        return None
+        if not symlink_target or not (
+            symlink_target.startswith(TMP_DEV_SHM_PREFIXES)
+            or symlink_target.startswith("/home/")
+            or has_hidden_path(symlink_target, ignore_names={".config"})
+        ):
+            return None
+        content = ""
 
     sections = parse_systemd_ini(content)
     unit_sec = sections.get("Unit", {})
@@ -521,8 +452,8 @@ def analyze_unit_file(
     exec_starts = _get_all(service_sec, "ExecStart")
     exec_start_pres = _get_all(service_sec, "ExecStartPre")
     exec_start_posts = _get_all(service_sec, "ExecStartPost")
-    exec_stop = _get_last(service_sec, "ExecStop")
-    exec_reload = _get_last(service_sec, "ExecReload")
+    exec_stops = _get_all(service_sec, "ExecStop")
+    exec_reloads = _get_all(service_sec, "ExecReload")
     condition_path = _get_first(unit_sec, "ConditionPathExists") or _get_first(
         service_sec, "ConditionPathExists"
     )
@@ -537,10 +468,8 @@ def analyze_unit_file(
     all_execs.extend(exec_starts)
     all_execs.extend(exec_start_pres)
     all_execs.extend(exec_start_posts)
-    if exec_stop:
-        all_execs.append(exec_stop)
-    if exec_reload:
-        all_execs.append(exec_reload)
+    all_execs.extend(exec_stops)
+    all_execs.extend(exec_reloads)
 
     # Unit user for linger evaluation
     eval_user = user_from_path or user_directive
@@ -558,10 +487,10 @@ def analyze_unit_file(
         unit_user=eval_user,
         lingering_users=lingering_users,
         target=target,
+        symlink_target=symlink_target,
     )
 
     category = _determine_category(path, flags, is_user_unit)
-    risk_level = _determine_risk_level(flags, is_system_unit)
 
     service_name = posixpath.basename(path)
     primary_exec_start = exec_starts[-1] if exec_starts else None
@@ -573,6 +502,8 @@ def analyze_unit_file(
 
     if is_system_unit:
         details["system_config_path"] = path
+    if symlink_target is not None:
+        details["symlink_target"] = symlink_target
 
     if primary_exec_start is not None:
         details["exec_start"] = primary_exec_start
@@ -584,10 +515,12 @@ def analyze_unit_file(
         details["exec_start_post"] = (
             exec_start_posts[0] if len(exec_start_posts) == 1 else exec_start_posts
         )
-    if exec_stop is not None:
-        details["exec_stop"] = exec_stop
-    if exec_reload is not None:
-        details["exec_reload"] = exec_reload
+    if exec_stops:
+        details["exec_stop"] = exec_stops[-1] if len(exec_stops) == 1 else exec_stops
+    if exec_reloads:
+        details["exec_reload"] = (
+            exec_reloads[-1] if len(exec_reloads) == 1 else exec_reloads
+        )
     if condition_path is not None:
         details["condition_path_exists"] = condition_path
 
@@ -618,15 +551,16 @@ def analyze_unit_file(
     if decoded_payload is not None:
         details["decoded_payload"] = decoded_payload
 
-    return Finding(
-        id="",
-        category=category,
-        risk_level=risk_level,
-        technique_id=TECHNIQUE_ID,
-        path=path,
-        details=details,
-        raw_content=content,
-        decoded_payload=decoded_payload,
+    return with_evaluated_risk(
+        Finding(
+            id="",
+            category=category,
+            technique_id=TECHNIQUE_ID,
+            path=path,
+            details=details,
+            raw_content=content if content else f"symlink -> {symlink_target}",
+            decoded_payload=decoded_payload,
+        )
     )
 
 
@@ -659,15 +593,24 @@ def analyze_systemd(target: AnalysisTarget) -> list[Finding]:
         if user and not user.startswith("."):
             lingering_users.add(user)
 
-    if target.virtual_paths:
-        for vpath in target.virtual_paths:
-            if vpath.startswith("/var/lib/systemd/linger/"):
-                user = posixpath.basename(vpath)
-                if user and not user.startswith("."):
-                    lingering_users.add(user)
+    def _unit_priority(unit_path: str) -> tuple[int, str]:
+        if unit_path.startswith("/etc/systemd/system/"):
+            is_wants = ".wants/" in unit_path or ".requires/" in unit_path
+            return (1 if is_wants else 0, unit_path)
+        if unit_path.startswith("/lib/systemd/system/"):
+            return (2, unit_path)
+        if unit_path.startswith("/usr/lib/systemd/system/"):
+            return (3, unit_path)
+        return (4, unit_path)
 
+    seen_physical: set[str] = set()
     findings: list[Finding] = []
-    for path in sorted(discovered_paths):
+    for path in sorted(discovered_paths, key=_unit_priority):
+        phys = target.get_physical_path(path)
+        if phys is not None:
+            if phys in seen_physical:
+                continue
+            seen_physical.add(phys)
         finding = analyze_unit_file(target, path, lingering_users)
         if finding is not None:
             findings.append(finding)
@@ -675,27 +618,9 @@ def analyze_systemd(target: AnalysisTarget) -> list[Finding]:
     return findings
 
 
-class LinuxSystemdParser:
-    """Parser class interface matching Linux coordinator dispatch."""
-
-    @classmethod
-    def parse(cls, target: AnalysisTarget) -> list[Finding]:
-        """Dispatch analysis on target.
-
-        Args:
-            target: The AnalysisTarget to inspect.
-
-        Returns:
-            List of detected systemd findings.
-        """
-        return analyze_systemd(target)
-
-
 __all__ = [
-    "LinuxSystemdParser",
     "analyze_systemd",
     "analyze_unit_file",
-    "extract_and_decode_base64",
     "extract_binary_and_script",
     "parse_systemd_ini",
 ]

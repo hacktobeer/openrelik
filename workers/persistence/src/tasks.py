@@ -52,6 +52,7 @@ TASK_METADATA: dict[str, Any] = {
             "label": "Include Raw Content",
             "description": "Include raw configuration text snippets in findings",
             "type": "checkbox",
+            "value": True,
         },
     ],
 }
@@ -93,8 +94,10 @@ def command(
         raise RuntimeError("No input files provided.")
 
     min_risk_level = task_config.get("min_risk_level") or None
-    include_raw_val = task_config.get("include_raw_content", True)
-    if isinstance(include_raw_val, str):
+    include_raw_val = task_config.get("include_raw_content")
+    if include_raw_val is None:
+        include_raw_content = True
+    elif isinstance(include_raw_val, str):
         include_raw_content = include_raw_val.lower() not in ("false", "0", "no")
     else:
         include_raw_content = bool(include_raw_val)
@@ -129,7 +132,3 @@ def command(
         task_report=report.to_dict(),
         meta=meta.to_dict(),
     )
-
-
-# Alias task command to persistence
-persistence = command

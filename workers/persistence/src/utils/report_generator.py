@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+from collections import Counter
 from typing import Any
 
 from openrelik_worker_common.reporting import Priority, Report
@@ -28,21 +30,25 @@ CATEGORY_DISPLAY_NAMES: dict[str, str] = {
     "cross_boundary_cron": "Cross-Boundary Cron Execution",
     "cross_boundary_init": "Cross-Boundary Init Script Execution",
     "cross_boundary_sudoers": "Cross-Boundary Sudoers Execution",
+    "cross_boundary_pam": "Cross-Boundary PAM Execution",
+    "cross_boundary_ld_preload": "Cross-Boundary Dynamic Linker Preload",
     "cross_boundary_autostart": "Cross-Boundary Autostart Execution",
+    "cross_boundary_shell": "Cross-Boundary Shell Profile Execution",
     "shell_rc_injection": "Shell RC Script Injection",
-    "shell_profiles": "Shell Profile Injection",
     "ssh_authorized_keys": "SSH Authorized Keys",
-    "ssh_config": "SSH Configuration",
+    "sshd_config_override": "SSH Daemon Configuration",
     "systemd_service": "Systemd Service",
     "systemd_timer": "Systemd Timer",
-    "systemd_user": "User Systemd Service",
+    "user_systemd_service": "User Systemd Service",
     "cron_job": "Scheduled Cron Job",
-    "cron_anacron": "Anacrontab Job",
-    "init_script": "SysV Init Script",
-    "rc_local": "RC Local Startup Script",
-    "ld_preload": "Dynamic Linker Preload",
-    "sudoers": "Sudoers Privileged Rule",
-    "pam_module": "PAM Authentication Module",
+    "anacron_job": "Anacrontab Job",
+    "cron_script": "Scheduled Cron Script",
+    "sysv_init_script": "SysV Init Script",
+    "rc_local_script": "RC Local Startup Script",
+    "ld_preload_hijack": "Dynamic Linker Preload",
+    "ld_so_conf_hijack": "Dynamic Linker Library Path",
+    "sudoers_privilege_persistence": "Sudoers Privileged Rule",
+    "pam_module_persistence": "PAM Authentication Module",
     "xdg_autostart": "XDG Desktop Autostart",
 }
 
@@ -134,57 +140,88 @@ def get_finding_title(finding: Finding) -> str:
         return str(finding.details["title"])
     if finding.details.get("description"):
         return str(finding.details["description"])
+    if finding.risk_level == RiskLevel.INFO:
+        return format_category_name(finding.category) or "Persistence Finding"
 
     category = finding.category.lower()
     flags = [str(f) for f in finding.details.get("flags", [])]
     flags_set = set(flags)
 
-    if category == "cross_boundary_systemd":
-        return "Systemd Service Points to User Home Directory"
-    if category == "cross_boundary_cron":
-        return "Cron Job Points to User Home Directory"
-    if category == "cross_boundary_init":
-        return "Init Script Points to User Home Directory"
-    if category == "cross_boundary_sudoers":
-        return "Sudoers Rule Points to User Path"
-    if category == "cross_boundary_autostart":
-        return "Desktop Autostart Points to User Home Directory"
+    is_temp_cross_boundary = "CROSS_BOUNDARY_TEMP_EXECUTION" in flags_set or str(
+        finding.details.get("target_binary_path")
+        or finding.details.get("target_executable")
+        or ""
+    ).startswith(("/tmp/", "/var/tmp/", "/dev/shm/"))
+    target_dest = (
+        "Temporary Directory" if is_temp_cross_boundary else "User Home Directory"
+    )
 
-    if category in ("shell_rc_injection", "shell_profiles"):
+    if category == "cross_boundary_systemd":
+        return f"Systemd Service Points to {target_dest}"
+    if category == "cross_boundary_cron":
+        return f"Cron Job Points to {target_dest}"
+    if category == "cross_boundary_init":
+        return f"Init Script Points to {target_dest}"
+    if category == "cross_boundary_sudoers":
+        return f"Sudoers Rule Points to {target_dest}"
+    if category == "cross_boundary_pam":
+        return f"PAM Configuration Points to {target_dest}"
+    if category == "cross_boundary_ld_preload":
+        return f"Dynamic Linker Preload Points to {target_dest}"
+    if category == "cross_boundary_autostart":
+        return f"Desktop Autostart Points to {target_dest}"
+    if category == "cross_boundary_shell":
+        return f"Global Shell Profile Points to {target_dest}"
+
+    if category == "shell_rc_injection":
         if "BASE64_PAYLOAD" in flags_set or finding.decoded_payload:
-            return "Encoded Payload in User Shell Profile"
-        if "REVERSE_SHELL" in flags_set:
-            return "Reverse Shell Injected into User Shell Profile"
-        if "PROMPT_COMMAND" in flags_set or "PROMPT_COMMAND_INJECTION" in flags_set:
-            return "Prompt Command Hook Injected into User Shell Profile"
+            return "Encoded Payload in Shell Profile"
+        if "REVERSE_SHELL_PATTERN" in flags_set:
+            return "Reverse Shell Injected into Shell Profile"
+        if "PROMPT_COMMAND_HOOK" in flags_set:
+            return "Prompt Command Hook Injected into Shell Profile"
         return "Suspicious Shell Profile Modification"
 
-    if category in ("ssh_authorized_keys", "ssh_config"):
+    if category == "ssh_authorized_keys":
         if "SSH_FORCED_COMMAND" in flags_set:
             return "SSH Authorized Key with Forced Command Execution"
-        return "New SSH Public Key Added to User Directory"
+        return "SSH Public Key in Authorized Keys"
 
-    if category == "ld_preload":
+    if category == "sshd_config_override":
+        return "Suspicious SSH Daemon Configuration"
+
+    if category == "ld_preload_hijack":
         return "Dynamic Linker Preload Detected"
+    if category == "ld_so_conf_hijack":
+        return "Non-Standard Dynamic Linker Library Path"
 
-    if category in ("systemd_service", "systemd_timer", "systemd_user"):
-        if "SUSPICIOUS_PATH_TMP" in flags_set:
+    if category in ("systemd_service", "systemd_timer", "user_systemd_service"):
+        if (
+            "EXEC_FROM_TMP_OR_DEV_SHM" in flags_set
+            or "SUSPICIOUS_PATH_TMP" in flags_set
+        ):
             return "Systemd Service Executing from Temporary Directory"
+        if "BASE64_PAYLOAD" in flags_set or finding.decoded_payload:
+            return "Systemd Service with Encoded Payload"
         return "Suspicious Systemd Service Configuration"
 
-    if category in ("cron_job", "cron_anacron"):
-        if "CRON_REVERSE_SHELL" in flags_set:
+    if category in ("cron_job", "anacron_job", "cron_script"):
+        if "REVERSE_SHELL_PATTERN" in flags_set:
             return "Cron Job with Reverse Shell Command"
-        if "CRON_DOWNLOAD_AND_EXECUTE" in flags_set:
+        if "DOWNLOAD_CRADLE" in flags_set:
             return "Cron Job Downloading and Executing Remote Script"
         return "Suspicious Scheduled Cron Job"
 
-    if category == "sudoers":
+    if category == "sudoers_privilege_persistence":
         return "Privileged Sudoers Configuration"
-    if category == "pam_module":
+    if category == "pam_module_persistence":
         return "Non-Standard PAM Module Configuration"
     if category == "xdg_autostart":
         return "Suspicious XDG Desktop Autostart Entry"
+    if category == "rc_local_script":
+        return "Suspicious RC Local Startup Script"
+    if category == "sysv_init_script":
+        return "Suspicious SysV Init Script"
 
     return format_category_name(finding.category) or "Persistence Finding"
 
@@ -211,39 +248,68 @@ def get_risk_explanation(finding: Finding) -> str:
         "cross_boundary" in category
         or "SYSTEM_SERVICE_POINTS_TO_USER_HOME" in flags_set
     ):
-        home_path = str(
+        target_path = str(
             finding.details.get("target_binary_path")
             or finding.details.get("target_executable")
             or ""
         )
+        if "CROSS_BOUNDARY_TEMP_EXECUTION" in flags_set or target_path.startswith(
+            ("/tmp/", "/var/tmp/", "/dev/shm/")
+        ):
+            path_ref = f" (`{target_path}`)" if target_path else ""
+            return (
+                f"A system-level configuration runs a binary or script from a world-writable temporary directory{path_ref}. "
+                "Unprivileged users can replace files in temporary directories to gain privileged execution."
+            )
         home_dir = ""
-        if "/home/" in home_path:
-            parts = home_path.split("/")
+        if "/home/" in target_path:
+            parts = target_path.split("/")
             if len(parts) >= 3:
                 home_dir = f" (`/{parts[1]}/{parts[2]}`)"
         return (
-            f"A root-level system service is configured to run a binary located inside a user's home directory{home_dir}. "
-            "This allows unprivileged file modifications to alter root execution."
+            f"A system-level configuration runs a binary or script located inside a user's home directory{home_dir}. "
+            "This allows unprivileged file modifications to alter privileged execution."
         )
 
-    if "shell" in category or "BASE64_PAYLOAD" in flags_set or finding.decoded_payload:
+    if "shell" in category:
         filename = finding.path.split("/")[-1] if "/" in finding.path else finding.path
         file_ref = f" (`{filename}`)" if filename else ""
+        if "BASE64_PAYLOAD" in flags_set or finding.decoded_payload:
+            return (
+                f"Detected a Base64-encoded execution string inside a shell startup file{file_ref}. "
+                "This automatically executes commands when the user logs in or starts an interactive shell."
+            )
+        if "REVERSE_SHELL_PATTERN" in flags_set:
+            return (
+                f"Detected a reverse shell command inside a shell startup file{file_ref}. "
+                "This establishes an outbound shell connection when the user starts a session."
+            )
         return (
-            f"Detected a Base64-encoded execution string inside a shell startup file{file_ref}. "
-            "This will automatically execute commands whenever the user logs in or starts an interactive session."
+            f"Detected suspicious commands inside a shell startup file{file_ref}. "
+            "This automatically executes when the user logs in or starts an interactive shell."
         )
+
+    if category == "sshd_config_override":
+        return "SSH daemon configuration relaxes authentication controls or enables command execution hooks."
 
     if "ssh" in category or "UNCOMMON_SSH_KEY_COMMENT" in flags_set:
         if "SSH_FORCED_COMMAND" in flags_set:
             return "SSH authorized key configured with a forced command option that executes scripts immediately upon authentication."
-        return "RSA public key added without standard corporate key management tags."
+        return "SSH public key present in authorized_keys granting remote login access."
 
-    if "ld_preload" in category or "LD_PRELOAD_FILE_PRESENT" in flags_set:
+    if "ld_preload" in category:
         return "Dynamic linker preload file intercepts system library calls, allowing user-space rootkits or persistence hooks."
 
-    if "sudoers" in category or "SUDOERS_NOPASSWD_ALL" in flags_set:
+    if "ld_so_conf" in category:
+        return "Dynamic linker configuration includes a non-standard library search path that can hijack shared library loading."
+
+    if "sudoers" in category:
         return "Sudoers rule grants elevated execution permissions without password verification."
+
+    if "systemd" in category:
+        if "BASE64_PAYLOAD" in flags_set or finding.decoded_payload:
+            return "Systemd unit executes a Base64-encoded command payload."
+        return "Systemd unit configured to run automatically on boot or on a timer."
 
     if "cron" in category:
         return "Scheduled cron task configured to execute automatically at defined intervals."
@@ -260,6 +326,12 @@ def get_risk_explanation(finding: Finding) -> str:
     return f"Persistence mechanism identified in `{finding.path}` requiring forensic review."
 
 
+def _markdown_fence(text: str) -> str:
+    """Return a backtick fence longer than any backtick run in text."""
+    longest = max((len(m.group(0)) for m in re.finditer(r"`+", text)), default=0)
+    return "`" * max(3, longest + 1)
+
+
 def format_finding_code_blocks(finding: Finding) -> list[str]:
     """Format raw content and decoded payload into Markdown code blocks.
 
@@ -273,15 +345,24 @@ def format_finding_code_blocks(finding: Finding) -> list[str]:
     category = finding.category.lower()
     path = finding.path.lower()
     raw = (finding.raw_content or "").strip()
+    max_preview_chars = 4096
+    if len(raw) > max_preview_chars:
+        raw = (
+            raw[:max_preview_chars]
+            + "\n... [truncated; full content in persistence_report.json]"
+        )
 
     if raw:
+        fence = _markdown_fence(raw)
         if (
             "systemd" in category
             or path.endswith((".service", ".timer", ".target", ".socket"))
             or "[unit]" in raw.lower()
             or "[service]" in raw.lower()
         ):
-            blocks.append(f"#### Executable Configuration Details\n```ini\n{raw}\n```")
+            blocks.append(
+                f"#### Executable Configuration Details\n{fence}ini\n{raw}\n{fence}"
+            )
         elif (
             "shell" in category
             or "cron" in category
@@ -289,15 +370,18 @@ def format_finding_code_blocks(finding: Finding) -> list[str]:
             or finding.decoded_payload is not None
             or path.endswith((".sh", ".bashrc", ".profile", ".zshrc", ".bash_profile"))
         ):
-            blocks.append(f"#### Extracted Raw Payload\n```bash\n{raw}\n```")
+            blocks.append(f"#### Extracted Raw Payload\n{fence}bash\n{raw}\n{fence}")
         elif "ssh" in category or "authorized_keys" in path:
-            blocks.append(f"```\n{raw}\n```")
+            blocks.append(f"{fence}\n{raw}\n{fence}")
         else:
-            blocks.append(f"#### Configuration Details\n```\n{raw}\n```")
+            blocks.append(f"#### Configuration Details\n{fence}\n{raw}\n{fence}")
 
     if finding.decoded_payload:
         decoded = finding.decoded_payload.strip()
-        blocks.append(f"#### Decoded Execution Preview\n```bash\n{decoded}\n```")
+        dec_fence = _markdown_fence(decoded)
+        blocks.append(
+            f"#### Decoded Execution Preview\n{dec_fence}bash\n{decoded}\n{dec_fence}"
+        )
 
     return blocks
 
@@ -313,13 +397,7 @@ def render_finding_block(finding: Finding, number: int) -> str:
         Rendered Markdown subsection string for the finding.
     """
     title = get_finding_title(finding)
-    risk_level_str = (
-        finding.risk_level.value
-        if isinstance(finding.risk_level, RiskLevel)
-        else str(finding.risk_level).upper()
-    )
-
-    lines = [f"### {number}. [{risk_level_str}] {title}"]
+    lines = [f"### {number}. [{finding.risk_level.value}] {title}"]
 
     if finding.technique_id:
         lines.append(f"* **Technique:** {format_technique_link(finding.technique_id)}")
@@ -374,22 +452,14 @@ def get_highest_priority(findings: list[Finding]) -> Priority:
     Returns:
         Priority enum value corresponding to highest severity finding.
     """
-    risk_levels: set[str] = set()
-    for f in findings:
-        if isinstance(f.risk_level, RiskLevel):
-            risk_levels.add(f.risk_level.value)
-        else:
-            risk_levels.add(str(f.risk_level).upper())
-
-    if RiskLevel.CRITICAL.value in risk_levels:
+    risk_levels = {f.risk_level for f in findings}
+    if RiskLevel.CRITICAL in risk_levels:
         return Priority.CRITICAL
-    if RiskLevel.HIGH.value in risk_levels:
+    if RiskLevel.HIGH in risk_levels:
         return Priority.HIGH
-    if RiskLevel.MEDIUM.value in risk_levels:
+    if RiskLevel.MEDIUM in risk_levels:
         return Priority.MEDIUM
-    if RiskLevel.INFO.value in risk_levels:
-        return Priority.INFO
-    return Priority.LOW
+    return Priority.INFO
 
 
 def get_primary_categories_for_risk(
@@ -407,12 +477,7 @@ def get_primary_categories_for_risk(
     categories: list[str] = []
     seen: set[str] = set()
     for f in findings:
-        rl = (
-            f.risk_level
-            if isinstance(f.risk_level, RiskLevel)
-            else RiskLevel(str(f.risk_level).upper())
-        )
-        if rl == risk_level:
+        if f.risk_level == risk_level:
             cat_display = format_category_name(f.category)
             if cat_display not in seen:
                 seen.add(cat_display)
@@ -450,6 +515,9 @@ def generate_recommended_actions(
     for f in findings:
         if f.details.get("recommendation"):
             add_rec(str(f.details["recommendation"]))
+
+        if f.risk_level == RiskLevel.INFO:
+            continue
 
         target_bin = (
             f.details.get("target_binary_path")
@@ -550,7 +618,7 @@ def build_json_report(meta: ReportMeta, findings: list[Finding]) -> dict[str, An
     Returns:
         Structured dictionary matching report JSON schema.
     """
-    meta_dict = meta.to_dict() if hasattr(meta, "to_dict") else dict(meta)
+    meta_dict = meta.to_dict()
     if not meta_dict.get("total_findings") and findings:
         meta_dict["total_findings"] = len(findings)
     elif not findings:
@@ -558,9 +626,7 @@ def build_json_report(meta: ReportMeta, findings: list[Finding]) -> dict[str, An
 
     return {
         "meta": meta_dict,
-        "findings": [
-            f.to_dict() if hasattr(f, "to_dict") else dict(f) for f in findings
-        ],
+        "findings": [f.to_dict() for f in findings],
     }
 
 
@@ -627,30 +693,11 @@ def build_task_report(meta: ReportMeta, findings: list[Finding]) -> Report:
 
     # Section 2: Findings Summary table
     s2 = report.add_section()
-    crit_count = sum(
-        1
-        for f in findings
-        if (f.risk_level.value if isinstance(f.risk_level, RiskLevel) else f.risk_level)
-        == RiskLevel.CRITICAL.value
-    )
-    high_count = sum(
-        1
-        for f in findings
-        if (f.risk_level.value if isinstance(f.risk_level, RiskLevel) else f.risk_level)
-        == RiskLevel.HIGH.value
-    )
-    med_count = sum(
-        1
-        for f in findings
-        if (f.risk_level.value if isinstance(f.risk_level, RiskLevel) else f.risk_level)
-        == RiskLevel.MEDIUM.value
-    )
-    info_count = sum(
-        1
-        for f in findings
-        if (f.risk_level.value if isinstance(f.risk_level, RiskLevel) else f.risk_level)
-        == RiskLevel.INFO.value
-    )
+    risk_counts = Counter(f.risk_level for f in findings)
+    crit_count = risk_counts[RiskLevel.CRITICAL]
+    high_count = risk_counts[RiskLevel.HIGH]
+    med_count = risk_counts[RiskLevel.MEDIUM]
+    info_count = risk_counts[RiskLevel.INFO]
 
     crit_cats = get_primary_categories_for_risk(findings, RiskLevel.CRITICAL)
     high_cats = get_primary_categories_for_risk(findings, RiskLevel.HIGH)
@@ -670,19 +717,12 @@ def build_task_report(meta: ReportMeta, findings: list[Finding]) -> Report:
     ]
     s2.content.append("\n".join(summary_table_lines))
 
-    # Partition findings into Critical/High and Medium/Info
-    crit_high_findings: list[Finding] = []
-    med_info_findings: list[Finding] = []
-    for f in findings:
-        rl = (
-            f.risk_level.value
-            if isinstance(f.risk_level, RiskLevel)
-            else str(f.risk_level).upper()
-        )
-        if rl in (RiskLevel.CRITICAL.value, RiskLevel.HIGH.value):
-            crit_high_findings.append(f)
-        else:
-            med_info_findings.append(f)
+    # Partition findings into Critical/High, Medium, and Info
+    crit_high_findings = [
+        f for f in findings if f.risk_level in (RiskLevel.CRITICAL, RiskLevel.HIGH)
+    ]
+    med_findings = [f for f in findings if f.risk_level == RiskLevel.MEDIUM]
+    info_findings = [f for f in findings if f.risk_level == RiskLevel.INFO]
 
     # Section 3: Critical & High Risk Findings
     s3 = report.add_section()
@@ -701,15 +741,26 @@ def build_task_report(meta: ReportMeta, findings: list[Finding]) -> Report:
     crit_high_lines.extend(["", "---"])
     s3.content.append("\n".join(crit_high_lines))
 
-    # Section 4: Medium & Low Risk Findings
+    # Section 4: Medium & Low Risk Findings (cap INFO baseline items at 25)
+    max_info_rendered = 25
+    rendered_med_info = med_findings + info_findings[:max_info_rendered]
+    omitted_info = max(0, len(info_findings) - max_info_rendered)
+
     s4 = report.add_section()
     med_info_lines = ["\n## ⚠️ Medium & Low Risk Findings\n"]
-    if med_info_findings:
+    if rendered_med_info:
         med_blocks: list[str] = []
-        for f in med_info_findings:
+        for f in rendered_med_info:
             med_blocks.append(render_finding_block(f, finding_idx))
             finding_idx += 1
         med_info_lines.append("\n\n---\n\n".join(med_blocks))
+        if omitted_info:
+            med_info_lines.extend(
+                [
+                    "",
+                    f"*... {omitted_info} additional INFO baseline entries omitted from Markdown preview (see `persistence_report.json` for full output).*",
+                ]
+            )
     else:
         med_info_lines.append(
             "*No medium or low-risk persistence mechanisms detected.*"
@@ -728,23 +779,8 @@ def build_task_report(meta: ReportMeta, findings: list[Finding]) -> Report:
     return report
 
 
-def render_markdown_report(meta: ReportMeta, findings: list[Finding]) -> str:
-    """Render the full Markdown report as a string conforming to Section 4.2.
-
-    Args:
-        meta: Report metadata header.
-        findings: List of identified persistence findings.
-
-    Returns:
-        Rendered Markdown document string.
-    """
-    report = build_task_report(meta, findings)
-    return report.to_markdown()
-
-
 __all__ = [
     "build_json_report",
     "build_task_report",
-    "render_markdown_report",
     "write_json_report",
 ]

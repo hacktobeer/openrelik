@@ -34,16 +34,9 @@ from src.utils.linux_ssh import analyze_ssh
 from src.utils.linux_systemd import analyze_systemd
 from src.utils.models import AnalysisTarget, Finding, ReportMeta, RiskLevel
 from src.utils.os_detector import detect_os_and_hostname
-from src.utils.scoring_engine import score_and_rank_findings
+from src.utils.scoring_engine import LEVEL_SCORE, score_and_rank_findings
 
 logger: logging.Logger = logging.getLogger(__name__)
-
-RISK_LEVEL_ORDER: dict[RiskLevel, int] = {
-    RiskLevel.CRITICAL: 4,
-    RiskLevel.HIGH: 3,
-    RiskLevel.MEDIUM: 2,
-    RiskLevel.INFO: 1,
-}
 
 
 def _parse_min_risk_level(level: str | RiskLevel | None) -> RiskLevel | None:
@@ -65,23 +58,6 @@ def _parse_min_risk_level(level: str | RiskLevel | None) -> RiskLevel | None:
     except ValueError:
         logger.warning("Unrecognized min_risk_level '%s', ignoring filter", level)
         return None
-
-
-def _get_risk_score(risk_level: str | RiskLevel) -> int:
-    """Return numeric severity score for a given RiskLevel or string.
-
-    Args:
-        risk_level: RiskLevel enum or case-insensitive severity string.
-
-    Returns:
-        Integer score between 1 (INFO) and 4 (CRITICAL), or 0 if unrecognized.
-    """
-    if isinstance(risk_level, RiskLevel):
-        return RISK_LEVEL_ORDER.get(risk_level, 0)
-    try:
-        return RISK_LEVEL_ORDER.get(RiskLevel(str(risk_level).upper()), 0)
-    except ValueError:
-        return 0
 
 
 def analyze_linux_target(target: AnalysisTarget) -> list[Finding]:
@@ -152,7 +128,7 @@ def run_linux_persistence_analysis(
         cur_os, cur_host = detect_os_and_hostname(target)
         if hostname == "unknown" and cur_host and cur_host != "unknown":
             hostname = cur_host
-        if cur_os and cur_os != "unknown":
+        if os_name == "linux" and cur_os and cur_os not in ("unknown", "linux"):
             os_name = cur_os
 
         target_findings = analyze_linux_target(target)
@@ -163,9 +139,9 @@ def run_linux_persistence_analysis(
     if min_risk_level is not None:
         parsed_min = _parse_min_risk_level(min_risk_level)
         if parsed_min is not None:
-            min_score = RISK_LEVEL_ORDER[parsed_min]
+            min_score = LEVEL_SCORE[parsed_min]
             scored_findings = [
-                f for f in scored_findings if _get_risk_score(f.risk_level) >= min_score
+                f for f in scored_findings if LEVEL_SCORE[f.risk_level] >= min_score
             ]
             for idx, finding in enumerate(scored_findings, start=1):
                 finding.id = f"FINDING-{idx:03d}"
@@ -181,68 +157,7 @@ def run_linux_persistence_analysis(
     return meta, scored_findings
 
 
-class LinuxPersistenceAnalyzer:
-    """Orchestrator class for Linux persistence analysis."""
-
-    def __init__(self, target: AnalysisTarget | None = None) -> None:
-        """Initialize with an optional default target.
-
-        Args:
-            target: Optional AnalysisTarget to associate with this analyzer instance.
-        """
-        self.target: AnalysisTarget | None = target
-
-    def analyze_target(self, target: AnalysisTarget) -> list[Finding]:
-        """Analyze a single Linux target.
-
-        Args:
-            target: The AnalysisTarget to inspect.
-
-        Returns:
-            List of detected persistence findings.
-        """
-        return analyze_linux_target(target)
-
-    def analyze_targets(
-        self,
-        targets: list[AnalysisTarget],
-        min_risk_level: str | RiskLevel | None = None,
-    ) -> tuple[ReportMeta, list[Finding]]:
-        """Analyze multiple Linux targets, score, rank, and generate metadata.
-
-        Args:
-            targets: List of AnalysisTarget instances to inspect.
-            min_risk_level: Optional minimum risk severity threshold.
-
-        Returns:
-            Tuple of (ReportMeta, scored findings list).
-        """
-        return run_linux_persistence_analysis(targets, min_risk_level=min_risk_level)
-
-    def analyze(self, target: AnalysisTarget | None = None) -> list[Finding]:
-        """Convenience method to analyze a target.
-
-        Args:
-            target: Optional target to analyze, defaults to self.target.
-
-        Returns:
-            List of detected persistence findings.
-
-        Raises:
-            ValueError: If no target is provided and self.target is None.
-        """
-        t = target or self.target
-        if t is None:
-            raise ValueError("No target provided to analyze()")
-        return self.analyze_target(t)
-
-
-# Alias LinuxAnalyzer to LinuxPersistenceAnalyzer
-LinuxAnalyzer = LinuxPersistenceAnalyzer
-
 __all__ = [
-    "LinuxAnalyzer",
-    "LinuxPersistenceAnalyzer",
     "analyze_linux_target",
     "run_linux_persistence_analysis",
 ]

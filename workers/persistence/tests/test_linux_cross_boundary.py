@@ -16,7 +16,6 @@
 from __future__ import annotations
 
 from src.utils.linux_cross_boundary import (
-    LinuxCrossBoundaryAnalyzer,
     analyze_cross_boundary,
     extract_temp_path,
     extract_user_home_path,
@@ -265,26 +264,6 @@ def test_non_cross_boundary_findings_preserved():
     assert results[1].risk_level == RiskLevel.HIGH
 
 
-def test_linux_cross_boundary_analyzer_class(tmp_path):
-    """Test LinuxCrossBoundaryAnalyzer class methods analyze and correlate."""
-    service_file = tmp_path / "test.service"
-    service_file.write_text("[Service]\nExecStart=/home/testuser/bin/service\n")
-
-    target = AnalysisTarget(
-        virtual_paths={"/etc/systemd/system/test.service": str(service_file)}
-    )
-
-    analyzer = LinuxCrossBoundaryAnalyzer(target)
-    findings = analyzer.analyze()
-
-    assert len(findings) == 1
-    assert findings[0].details["target_binary_owner"] == "testuser"
-
-    # Test correlate method
-    findings_correlate = analyzer.correlate()
-    assert len(findings_correlate) == 1
-
-
 def test_cross_boundary_ignores_comments_and_benign_env(tmp_path):
     """Verify comments and benign Environment directives do not trigger cross-boundary alerts."""
     content = (
@@ -306,3 +285,152 @@ def test_cross_boundary_ignores_comments_and_benign_env(tmp_path):
 
     findings = analyze_cross_boundary(target=target)
     assert len(findings) == 0
+
+
+def test_non_root_user_spool_crontab_not_cross_boundary(tmp_path):
+    """A regular user crontab pointing into their own home dir is not a system cross-boundary violation."""
+    alice_cron = tmp_path / "alice"
+    alice_cron.write_text("0 2 * * * /home/alice/backup.sh\n", encoding="utf-8")
+
+    root_cron = tmp_path / "root"
+    root_cron.write_text("0 3 * * * /home/alice/evil.sh\n", encoding="utf-8")
+
+    target = AnalysisTarget(
+        virtual_paths={
+            "/var/spool/cron/crontabs/alice": str(alice_cron),
+            "/var/spool/cron/crontabs/root": str(root_cron),
+        }
+    )
+
+    existing = [
+        Finding(
+            category="cron_user",
+            risk_level=RiskLevel.INFO,
+            technique_id="T1053.003",
+            path="/var/spool/cron/crontabs/alice",
+            details={"command": "/home/alice/backup.sh", "flags": []},
+        ),
+        Finding(
+            category="cron_user",
+            risk_level=RiskLevel.INFO,
+            technique_id="T1053.003",
+            path="/var/spool/cron/crontabs/root",
+            details={"command": "/home/alice/evil.sh", "flags": []},
+        ),
+    ]
+
+    findings = analyze_cross_boundary(target=target, existing_findings=existing)
+    by_path = {f.path: f for f in findings}
+    assert by_path["/var/spool/cron/crontabs/alice"].risk_level == RiskLevel.INFO
+    assert by_path["/var/spool/cron/crontabs/alice"].category == "cron_user"
+    assert by_path["/var/spool/cron/crontabs/root"].risk_level == RiskLevel.CRITICAL
+    assert by_path["/var/spool/cron/crontabs/root"].category == "cross_boundary_cron"
+
+
+def test_standalone_cross_boundary_glob_skips_non_root_spool_crontab(tmp_path):
+    """Standalone glob scan without existing_findings must not flag non-root spool crontabs."""
+    spool_dir = tmp_path / "var" / "spool" / "cron" / "crontabs"
+    spool_dir.mkdir(parents=True)
+    (spool_dir / "alice").write_text(
+        "0 2 * * * /home/alice/backup.sh\n", encoding="utf-8"
+    )
+    (spool_dir / "root").write_text("0 3 * * * /home/alice/evil.sh\n", encoding="utf-8")
+
+    target = AnalysisTarget(root_path=str(tmp_path))
+    findings = analyze_cross_boundary(target=target)
+    assert len(findings) == 1
+    assert findings[0].path == "/var/spool/cron/crontabs/root"
+    assert findings[0].risk_level == RiskLevel.CRITICAL
+
+
+def test_bare_tmp_directory_argument_not_cross_boundary(tmp_path):
+    """Routine commands referencing bare /tmp directory (e.g. find /tmp) must not trigger CRITICAL."""
+    cron_file = tmp_path / "cleanup"
+    cron_file.write_text(
+        "0 3 * * * root /usr/bin/find /tmp -type f -delete\n", encoding="utf-8"
+    )
+    init_file = tmp_path / "mountall"
+    init_file.write_text("#!/bin/sh\nchmod 1777 /tmp\n", encoding="utf-8")
+
+    target = AnalysisTarget(
+        virtual_paths={
+            "/etc/cron.d/cleanup": str(cron_file),
+            "/etc/init.d/mountall": str(init_file),
+        }
+    )
+    findings = analyze_cross_boundary(target=target)
+    assert findings == []
+
+
+def test_etc_passwd_and_working_directory_not_flagged_as_cross_boundary(tmp_path):
+    """Non-persistence /etc/passwd and systemd WorkingDirectory must not raise CRITICAL."""
+    passwd = tmp_path / "passwd"
+    passwd.write_text("alice:x:1000:1000::/home/alice:/bin/bash\n", encoding="utf-8")
+
+    target = AnalysisTarget(virtual_paths={"/etc/passwd": str(passwd)})
+    assert analyze_cross_boundary(target=target) == []
+
+    svc_finding = Finding(
+        category="systemd_service",
+        risk_level=RiskLevel.INFO,
+        technique_id="T1543.002",
+        path="/etc/systemd/system/web.service",
+        details={
+            "exec_start": "/usr/bin/node /opt/app/server.js",
+            "working_directory": "/home/deploy/app",
+            "flags": [],
+        },
+        raw_content=(
+            "[Service]\n"
+            "WorkingDirectory=/home/deploy/app\n"
+            "ExecStart=/usr/bin/node /opt/app/server.js\n"
+        ),
+    )
+    results = analyze_cross_boundary(target=None, existing_findings=[svc_finding])
+    assert len(results) == 1
+    assert results[0].risk_level == RiskLevel.INFO
+    assert results[0].category == "systemd_service"
+
+
+def test_cross_boundary_skips_symlinked_systemd_duplicates(tmp_path):
+    """Enabled .wants/ and usrmerge /lib -> /usr/lib symlinks must not emit duplicate CRITICAL findings."""
+    import os
+
+    from src.utils.linux_systemd import analyze_systemd
+
+    usr_sys = tmp_path / "usr" / "lib" / "systemd" / "system"
+    usr_sys.mkdir(parents=True)
+    (usr_sys / "evil.service").write_text(
+        "[Unit]\n[Service]\nExecStart=/home/alice/implant\n", encoding="utf-8"
+    )
+    os.symlink("/usr/lib", str(tmp_path / "lib"))
+    wants = tmp_path / "etc" / "systemd" / "system" / "multi-user.target.wants"
+    wants.mkdir(parents=True)
+    os.symlink("/lib/systemd/system/evil.service", str(wants / "evil.service"))
+
+    target = AnalysisTarget(root_path=str(tmp_path))
+    systemd_findings = analyze_systemd(target)
+    results = analyze_cross_boundary(target=target, existing_findings=systemd_findings)
+    assert len(results) == 1
+    assert results[0].risk_level == RiskLevel.CRITICAL
+
+
+def test_non_exec_tmp_references_mktemp_and_redirection_ignored(tmp_path):
+    """mktemp and log redirections to /tmp must not trigger cross-boundary CRITICAL findings."""
+    init_script = tmp_path / "x11-common"
+    init_script.write_text(
+        '#!/bin/sh\nfn="$(mktemp /tmp/testwriteable.XXXXXXXXXX)"\nrm -f "$fn"\n',
+        encoding="utf-8",
+    )
+    crontab = tmp_path / "crontab"
+    crontab.write_text(
+        "0 2 * * * root /usr/local/bin/backup.sh > /tmp/backup.log 2>&1\n",
+        encoding="utf-8",
+    )
+    target = AnalysisTarget(
+        virtual_paths={
+            "/etc/init.d/x11-common": str(init_script),
+            "/etc/crontab": str(crontab),
+        }
+    )
+    assert analyze_cross_boundary(target=target) == []

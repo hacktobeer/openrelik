@@ -21,16 +21,13 @@ import tempfile
 import pytest
 
 from src.utils.models import (
-    AnalysisContext,
     AnalysisTarget,
-    ArtifactTarget,
     Finding,
     PathTraversalSecurityError,
     ReportMeta,
     RiskLevel,
     normalize_virtual_path,
     safe_read_bytes,
-    safe_read_text,
     safe_resolve_path,
     safe_resolve_symlink,
 )
@@ -138,7 +135,7 @@ def test_safe_resolve_path_traversal_detection(tmp_path):
 
 
 def test_safe_read_bytes_and_text(tmp_path):
-    """Test safe_read_bytes and safe_read_text behaviors and boundaries."""
+    """Test safe_read_bytes and AnalysisTarget.read_text behaviors and boundaries."""
     root = str(tmp_path)
     file_dir = tmp_path / "etc" / "systemd" / "system"
     file_dir.mkdir(parents=True)
@@ -146,8 +143,10 @@ def test_safe_read_bytes_and_text(tmp_path):
     content = "Hello, OpenRelik Persistence Analyzer!\n" * 10
     target_file.write_text(content, encoding="utf-8")
 
+    target = AnalysisTarget(root_path=root)
+
     # Full text read
-    read_str = safe_read_text(root, "/etc/systemd/system/vuln.service")
+    read_str = target.read_text("/etc/systemd/system/vuln.service")
     assert read_str == content
 
     # Truncated read
@@ -157,14 +156,14 @@ def test_safe_read_bytes_and_text(tmp_path):
     assert truncated_bytes == b"Hello, Ope"
 
     # Non-existent file
-    assert safe_read_text(root, "/nonexistent/file") is None
+    assert target.read_text("/nonexistent/file") is None
     assert safe_read_bytes(root, "/nonexistent/file") is None
 
     # Directory target returns None
-    assert safe_read_text(root, "/etc/systemd") is None
+    assert target.read_text("/etc/systemd") is None
 
     # Traversal returns None
-    assert safe_read_text(root, "../../etc/passwd") is None
+    assert safe_read_bytes(root, "../../etc/passwd") is None
 
 
 def test_safe_resolve_symlink(tmp_path):
@@ -209,7 +208,7 @@ def test_safe_read_rejects_symlinked_directory_escape(tmp_path):
     root.mkdir()
     os.symlink(str(outside), str(root / "etc"))
 
-    assert safe_read_text(str(root), "/etc/secret.txt") is None
+    assert AnalysisTarget(root_path=str(root)).read_text("/etc/secret.txt") is None
     assert safe_read_bytes(str(root), "/etc/secret.txt") is None
 
 
@@ -222,7 +221,7 @@ def test_safe_read_rejects_final_component_symlink_escape(tmp_path):
     root.mkdir()
     os.symlink(str(outside), str(root / "passwd"))
 
-    assert safe_read_text(str(root), "/passwd") is None
+    assert AnalysisTarget(root_path=str(root)).read_text("/passwd") is None
     assert safe_read_bytes(str(root), "/passwd") is None
 
 
@@ -235,7 +234,7 @@ def test_safe_read_follows_in_root_symlink(tmp_path):
     (etc / "target.txt").write_text("inside", encoding="utf-8")
     os.symlink("target.txt", str(etc / "link.txt"))
 
-    assert safe_read_text(str(root), "/etc/link.txt") == "inside"
+    assert AnalysisTarget(root_path=str(root)).read_text("/etc/link.txt") == "inside"
 
 
 def test_safe_read_absolute_symlink_inside_root(tmp_path):
@@ -253,7 +252,10 @@ def test_safe_read_absolute_symlink_inside_root(tmp_path):
     os.symlink("/usr/lib/os-release", str(etc / "os-release"))
 
     assert safe_resolve_symlink(str(root), "/etc/os-release") == "/usr/lib/os-release"
-    assert safe_read_text(str(root), "/etc/os-release") == "ID=custom_distro\n"
+    assert (
+        AnalysisTarget(root_path=str(root)).read_text("/etc/os-release")
+        == "ID=custom_distro\n"
+    )
 
 
 def test_glob_single_star_does_not_cross_slash(tmp_path):
@@ -292,8 +294,115 @@ def test_analysis_target_with_root_path(tmp_path):
     matches = target.glob("/etc/cron.d/*")
     assert "/etc/cron.d/backup" in matches
 
-    # Alias check
-    assert ArtifactTarget is AnalysisTarget
+
+def test_target_exists_rejects_escaping_symlinks(tmp_path):
+    """exists() and get_physical_path() must not follow symlinks outside root_path."""
+    outside = tmp_path / "outside.txt"
+    outside.write_text("host file", encoding="utf-8")
+
+    root = tmp_path / "root"
+    linger = root / "var" / "lib" / "systemd" / "linger"
+    linger.mkdir(parents=True)
+
+    # Absolute symlink pointing to a path that exists on the host (/etc/hostname)
+    # but does not exist inside the image root.
+    os.symlink("/etc/hostname", str(linger / "alice"))
+    # Relative symlink escaping root_path.
+    os.symlink(str(outside), str(linger / "bob"))
+
+    target = AnalysisTarget(root_path=str(root))
+    assert not target.exists("/var/lib/systemd/linger/alice")
+    assert target.get_physical_path("/var/lib/systemd/linger/alice") is None
+    assert not target.exists("/var/lib/systemd/linger/bob")
+    assert target.get_physical_path("/var/lib/systemd/linger/bob") is None
+
+
+def test_glob_prunes_unrelated_subdirectories(tmp_path, monkeypatch):
+    """glob() must not descend into directories that do not match intermediate segments."""
+    root = tmp_path / "root"
+    systemd_dir = (
+        root
+        / "home"
+        / "alice"
+        / ".config"
+        / "systemd"
+        / "user"
+        / "default.target.wants"
+    )
+    systemd_dir.mkdir(parents=True)
+    (systemd_dir / "evil.service").write_text(
+        "[Service]\nExecStart=/tmp/x\n", encoding="utf-8"
+    )
+
+    # Unrelated deep tree that must never be entered.
+    unrelated = root / "home" / "alice" / "node_modules" / "pkg" / "nested"
+    unrelated.mkdir(parents=True)
+    (unrelated / "file.txt").write_text("x", encoding="utf-8")
+
+    visited: list[str] = []
+    real_walk = os.walk
+
+    def tracking_walk(top, *args, **kwargs):
+        for dirpath, dirnames, filenames in real_walk(top, *args, **kwargs):
+            visited.append(dirpath)
+            yield dirpath, dirnames, filenames
+
+    monkeypatch.setattr(os, "walk", tracking_walk)
+
+    target = AnalysisTarget(root_path=str(root))
+    matches = target.glob("/home/*/.config/systemd/user/*/*")
+    assert matches == [
+        "/home/alice/.config/systemd/user/default.target.wants/evil.service"
+    ]
+    assert not any("node_modules" in path for path in visited)
+
+
+def test_intermediate_absolute_directory_symlink_stays_in_root(tmp_path):
+    """Absolute directory symlinks inside a disk image (e.g. /etc/cron.d -> /var/spool/cron.d) resolve inside root."""
+    root = tmp_path / "root"
+    real_dir = root / "var" / "spool" / "cron.d"
+    real_dir.mkdir(parents=True)
+    (real_dir / "backup").write_text("0 * * * * root /bin/backup\n", encoding="utf-8")
+
+    etc = root / "etc"
+    etc.mkdir(parents=True)
+    os.symlink("/var/spool/cron.d", str(etc / "cron.d"))
+
+    target = AnalysisTarget(root_path=str(root))
+    assert target.exists("/etc/cron.d/backup")
+    assert target.read_text("/etc/cron.d/backup") == "0 * * * * root /bin/backup\n"
+    assert target.glob("/etc/cron.d/*") == ["/etc/cron.d/backup"]
+
+
+def test_safe_resolve_symlink_contained_through_intermediate_abs_dir_symlink(tmp_path):
+    """safe_resolve_symlink must resolve intermediate absolute dir symlinks inside root, not on host."""
+    root = tmp_path / "root"
+    etc = root / "etc"
+    etc.mkdir(parents=True)
+    # In-image absolute directory symlink /etc/rc.d -> /etc (must NOT resolve to host /etc)
+    os.symlink("/etc", str(etc / "rc.d"))
+    # In-image symlink /etc/rc.local -> /etc/init.d/custom
+    os.symlink("/etc/init.d/custom", str(etc / "rc.local"))
+
+    assert safe_resolve_symlink(str(root), "/etc/rc.d/rc.local") == "/etc/init.d/custom"
+    # Non-existent symlink inside image must return None even if host has /etc/mtab symlink
+    assert safe_resolve_symlink(str(root), "/etc/rc.d/mtab") is None
+
+
+def test_relative_symlink_inside_symlinked_directory_resolves_against_real_parent(
+    tmp_path,
+):
+    """Relative '..' symlinks inside a symlinked parent dir (e.g. RHEL /etc/rc2.d -> rc.d/rc2.d) resolve against the real parent."""
+    root = tmp_path / "root"
+    (root / "opt").mkdir(parents=True)
+    (root / "opt" / "evil.sh").write_text("#!/bin/sh\nid\n", encoding="utf-8")
+
+    rc2_real = root / "etc" / "rc.d" / "rc2.d"
+    rc2_real.mkdir(parents=True)
+    os.symlink("rc.d/rc2.d", str(root / "etc" / "rc2.d"))
+    os.symlink("../../../opt/evil.sh", str(rc2_real / "S99evil"))
+
+    assert safe_resolve_symlink(str(root), "/etc/rc2.d/S99evil") == "/opt/evil.sh"
 
 
 def test_analysis_target_with_virtual_paths():
@@ -318,17 +427,3 @@ def test_analysis_target_with_virtual_paths():
         assert glob_result == ["/etc/systemd/system/malicious.service"]
     finally:
         os.unlink(temp_file_path)
-
-
-def test_analysis_context():
-    """Test AnalysisContext initialization with default and custom values."""
-    ctx = AnalysisContext(target=None)
-    assert ctx.os_name == "linux"
-    assert ctx.hostname == "unknown"
-
-    ctx_custom = AnalysisContext(
-        target="mock_target", os_name="linux", hostname="host-01"
-    )
-    assert ctx_custom.os_name == "linux"
-    assert ctx_custom.hostname == "host-01"
-    assert ctx_custom.target == "mock_target"

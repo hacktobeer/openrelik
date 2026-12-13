@@ -23,42 +23,28 @@ import posixpath
 import re
 from typing import Any
 
+from src.utils.linux_heuristics import (
+    BASE64_CMD_PATTERN,
+    decode_inline_base64,
+    extract_executed_user_home_path,
+    has_reverse_shell,
+)
 from src.utils.models import (
     AnalysisTarget,
     Finding,
-    RiskLevel,
     normalize_virtual_path,
 )
+from src.utils.scoring_engine import with_evaluated_risk
 
 TECHNIQUE_ID: str = "T1098.004"
 CATEGORY_AUTHORIZED_KEYS: str = "ssh_authorized_keys"
 CATEGORY_SSHD_CONFIG: str = "sshd_config_override"
 
-REVERSE_SHELL_PATTERNS: list[re.Pattern[str]] = [
-    re.compile(r"/dev/tcp/"),
-    re.compile(r"/dev/udp/"),
-    re.compile(r"\bnc(\.traditional)?\s+-[a-zA-Z]*e\b"),
-    re.compile(r"\bncat\s+-[a-zA-Z]*e\b"),
-    re.compile(r"\bnetcat\s+-[a-zA-Z]*e\b"),
-    re.compile(r"\bmkfifo\b"),
-    re.compile(r"\bbash\s+-i\b"),
-    re.compile(r"\bsh\s+-i\b"),
-    re.compile(r"python.*socket", re.IGNORECASE),
-    re.compile(r"perl.*Socket", re.IGNORECASE),
-    re.compile(r"\bsocat\b"),
-]
-
 SUSPICIOUS_TMP_PATTERNS: list[re.Pattern[str]] = [
     re.compile(r"/tmp/"),
     re.compile(r"/var/tmp/"),
     re.compile(r"/dev/shm/"),
-    re.compile(r"/run/"),
-]
-
-BASE64_EXEC_PATTERNS: list[re.Pattern[str]] = [
-    re.compile(r"base64\s+(-d|--decode)", re.IGNORECASE),
-    re.compile(r"\|\s*base64\s+-d", re.IGNORECASE),
-    re.compile(r"b64decode", re.IGNORECASE),
+    re.compile(r"/run/shm/"),
 ]
 
 UNCOMMON_COMMENT_PATTERNS: list[re.Pattern[str]] = [
@@ -144,7 +130,14 @@ def parse_options_list(tokens: list[str]) -> dict[str, Any]:
             v = v.strip()
             if v.startswith('"') and v.endswith('"') and len(v) >= 2:
                 v = v[1:-1]
-            options[k] = v
+            if k in options:
+                existing = options[k]
+                if isinstance(existing, list):
+                    existing.append(v)
+                else:
+                    options[k] = [existing, v]
+            else:
+                options[k] = v
         else:
             options[item.strip()] = True
 
@@ -272,6 +265,28 @@ def infer_user_from_path(vpath: str) -> str:
     return "unknown"
 
 
+def _extract_percent_u_user(base_pat: str, vpath: str) -> str | None:
+    """Extract the username matched by %u in an AuthorizedKeysFile pattern."""
+    norm_pat = normalize_virtual_path(base_pat)
+    rx_parts: list[str] = ["^"]
+    first_u = True
+    i = 0
+    while i < len(norm_pat):
+        if norm_pat[i : i + 2] == "%u":
+            rx_parts.append("(?P<user>[^/]+)" if first_u else "[^/]+")
+            first_u = False
+            i += 2
+        elif norm_pat[i] == "*":
+            rx_parts.append("[^/]*")
+            i += 1
+        else:
+            rx_parts.append(re.escape(norm_pat[i]))
+            i += 1
+    rx_parts.append("$")
+    m = re.match("".join(rx_parts), normalize_virtual_path(vpath))
+    return m.group("user") if m and "user" in m.groupdict() else None
+
+
 def parse_sshd_line(line: str) -> tuple[str, str] | None:
     """Parse a single sshd_config line into (keyword, value) tuple.
 
@@ -285,26 +300,27 @@ def parse_sshd_line(line: str) -> tuple[str, str] | None:
     if not clean or clean.startswith("#"):
         return None
 
+    kw: str | None = None
+    val: str | None = None
     if "=" in clean:
         parts = clean.split("=", 1)
-        kw = parts[0].strip()
-        if " " not in kw:
-            val = parts[1].strip()
-            if val.startswith('"') and val.endswith('"') and len(val) >= 2:
-                val = val[1:-1]
-            return kw, val
+        cand_kw = parts[0].strip()
+        if " " not in cand_kw:
+            kw, val = cand_kw, parts[1].strip()
 
-    parts = clean.split(None, 1)
-    if len(parts) == 2:
-        kw = parts[0].strip()
-        val = parts[1].strip()
-        if not val.startswith('"') and " #" in val:
-            val = val.split(" #", 1)[0].strip()
-        if val.startswith('"') and val.endswith('"') and len(val) >= 2:
-            val = val[1:-1]
-        return kw, val
+    if kw is None:
+        parts = clean.split(None, 1)
+        if len(parts) == 2:
+            kw, val = parts[0].strip(), parts[1].strip()
 
-    return None
+    if kw is None or val is None:
+        return None
+
+    if not val.startswith('"') and " #" in val:
+        val = val.split(" #", 1)[0].strip()
+    if val.startswith('"') and val.endswith('"') and len(val) >= 2:
+        val = val[1:-1]
+    return kw, val
 
 
 class LinuxSSHParser:
@@ -394,18 +410,19 @@ class LinuxSSHParser:
         """
         if value.strip().lower() == "yes":
             self.findings.append(
-                Finding(
-                    category=CATEGORY_SSHD_CONFIG,
-                    risk_level=RiskLevel.MEDIUM,
-                    technique_id=TECHNIQUE_ID,
-                    path=config_path,
-                    details={
-                        "directive": "PermitRootLogin",
-                        "value": value,
-                        "line_number": line_no,
-                        "flags": ["SSHD_PERMIT_ROOT_LOGIN"],
-                    },
-                    raw_content=raw_line.strip(),
+                with_evaluated_risk(
+                    Finding(
+                        category=CATEGORY_SSHD_CONFIG,
+                        technique_id=TECHNIQUE_ID,
+                        path=config_path,
+                        details={
+                            "directive": "PermitRootLogin",
+                            "value": value,
+                            "line_number": line_no,
+                            "flags": ["SSHD_PERMIT_ROOT_LOGIN"],
+                        },
+                        raw_content=raw_line.strip(),
+                    )
                 )
             )
 
@@ -422,18 +439,19 @@ class LinuxSSHParser:
         """
         if value.strip().lower() == "yes":
             self.findings.append(
-                Finding(
-                    category=CATEGORY_SSHD_CONFIG,
-                    risk_level=RiskLevel.HIGH,
-                    technique_id=TECHNIQUE_ID,
-                    path=config_path,
-                    details={
-                        "directive": "PermitEmptyPasswords",
-                        "value": value,
-                        "line_number": line_no,
-                        "flags": ["SSHD_PERMIT_EMPTY_PASSWORDS"],
-                    },
-                    raw_content=raw_line.strip(),
+                with_evaluated_risk(
+                    Finding(
+                        category=CATEGORY_SSHD_CONFIG,
+                        technique_id=TECHNIQUE_ID,
+                        path=config_path,
+                        details={
+                            "directive": "PermitEmptyPasswords",
+                            "value": value,
+                            "line_number": line_no,
+                            "flags": ["SSHD_PERMIT_EMPTY_PASSWORDS"],
+                        },
+                        raw_content=raw_line.strip(),
+                    )
                 )
             )
 
@@ -453,28 +471,25 @@ class LinuxSSHParser:
             return
 
         flags = ["SSHD_AUTHORIZED_KEYS_COMMAND"]
-        risk_level = RiskLevel.MEDIUM
-
         if any(pat.search(cmd_val) for pat in SUSPICIOUS_TMP_PATTERNS):
             flags.append("COMMAND_IN_TMP")
-            risk_level = RiskLevel.CRITICAL
         elif "/home/" in cmd_val:
             flags.append("COMMAND_IN_USER_HOME")
-            risk_level = RiskLevel.CRITICAL
 
         self.findings.append(
-            Finding(
-                category=CATEGORY_SSHD_CONFIG,
-                risk_level=risk_level,
-                technique_id=TECHNIQUE_ID,
-                path=config_path,
-                details={
-                    "directive": "AuthorizedKeysCommand",
-                    "value": cmd_val,
-                    "line_number": line_no,
-                    "flags": flags,
-                },
-                raw_content=raw_line.strip(),
+            with_evaluated_risk(
+                Finding(
+                    category=CATEGORY_SSHD_CONFIG,
+                    technique_id=TECHNIQUE_ID,
+                    path=config_path,
+                    details={
+                        "directive": "AuthorizedKeysCommand",
+                        "value": cmd_val,
+                        "line_number": line_no,
+                        "flags": flags,
+                    },
+                    raw_content=raw_line.strip(),
+                )
             )
         )
 
@@ -497,7 +512,7 @@ class LinuxSSHParser:
             # Standard paths are located in .ssh/ directory
             if clean_token in STANDARD_AUTHORIZED_KEYS_PATTERNS:
                 continue
-            if clean_token.startswith((".ssh/", "%h/.ssh/")):
+            if clean_token.startswith((".ssh/", "%h/.ssh/", "~/.ssh/")):
                 continue
             non_standard.append(clean_token)
             self.custom_keys_file_patterns.append(clean_token)
@@ -506,32 +521,29 @@ class LinuxSSHParser:
             return
 
         flags = ["SSHD_CUSTOM_AUTHORIZED_KEYS_FILE"]
-        risk_level = RiskLevel.MEDIUM
-
         if any(
             any(pat.search(tok) for pat in SUSPICIOUS_TMP_PATTERNS)
             for tok in non_standard
         ):
             flags.append("KEYS_FILE_IN_TMP")
-            risk_level = RiskLevel.CRITICAL
         elif any("/home/" in tok for tok in non_standard):
             flags.append("KEYS_FILE_IN_USER_HOME")
-            risk_level = RiskLevel.HIGH
 
         self.findings.append(
-            Finding(
-                category=CATEGORY_SSHD_CONFIG,
-                risk_level=risk_level,
-                technique_id=TECHNIQUE_ID,
-                path=config_path,
-                details={
-                    "directive": "AuthorizedKeysFile",
-                    "value": value,
-                    "custom_paths": non_standard,
-                    "line_number": line_no,
-                    "flags": flags,
-                },
-                raw_content=raw_line.strip(),
+            with_evaluated_risk(
+                Finding(
+                    category=CATEGORY_SSHD_CONFIG,
+                    technique_id=TECHNIQUE_ID,
+                    path=config_path,
+                    details={
+                        "directive": "AuthorizedKeysFile",
+                        "value": value,
+                        "custom_paths": non_standard,
+                        "line_number": line_no,
+                        "flags": flags,
+                    },
+                    raw_content=raw_line.strip(),
+                )
             )
         )
 
@@ -580,19 +592,34 @@ class LinuxSSHParser:
             pattern: Directive pattern containing %u, %h, or literal paths.
             files_to_scan: Target map to update with discovered paths and users.
         """
-        if "%u" in pattern:
-            glob_pat = pattern.replace("%u", "*").replace("%h", "/home/*")
-            for vpath in self.target.glob(glob_pat):
-                user = posixpath.basename(vpath)
-                files_to_scan[vpath] = user
-        elif "%h" in pattern:
-            glob_pat = pattern.replace("%h", "/home/*")
-            for vpath in self.target.glob(glob_pat):
-                files_to_scan[vpath] = infer_user_from_path(vpath)
+        norm_pat = pattern.strip()
+        if norm_pat.startswith("~/"):
+            norm_pat = "%h/" + norm_pat[2:]
+        elif not norm_pat.startswith(("/", "%h")):
+            norm_pat = "%h/" + norm_pat
+
+        if "%u" in norm_pat:
+            home_bases = ("/home/*", "/root") if "%h" in norm_pat else ("",)
+            for base in home_bases:
+                base_pat = norm_pat.replace("%h", base)
+                glob_pat = base_pat.replace("%u", "*")
+                for vpath in self.target.glob(glob_pat):
+                    extracted = _extract_percent_u_user(base_pat, vpath)
+                    user = (
+                        "root"
+                        if base == "/root" and vpath.startswith("/root/")
+                        else (extracted or infer_user_from_path(vpath))
+                    )
+                    files_to_scan[vpath] = user
+        elif "%h" in norm_pat:
+            for base in ("/home/*", "/root"):
+                glob_pat = norm_pat.replace("%h", base)
+                for vpath in self.target.glob(glob_pat):
+                    files_to_scan[vpath] = infer_user_from_path(vpath)
         else:
-            if self.target.exists(pattern):
-                files_to_scan[pattern] = infer_user_from_path(pattern)
-            for vpath in self.target.glob(pattern):
+            if self.target.exists(norm_pat):
+                files_to_scan[norm_pat] = infer_user_from_path(norm_pat)
+            for vpath in self.target.glob(norm_pat):
                 if vpath not in files_to_scan:
                     files_to_scan[vpath] = infer_user_from_path(vpath)
 
@@ -633,55 +660,43 @@ class LinuxSSHParser:
                 if any(pat.search(cmd_str) for pat in SUSPICIOUS_TMP_PATTERNS):
                     flags.append("FORCED_COMMAND_TMP")
 
-                if any(pat.search(cmd_str) for pat in REVERSE_SHELL_PATTERNS):
+                if has_reverse_shell(cmd_str):
                     flags.append("REVERSE_SHELL")
 
-                if any(pat.search(cmd_str) for pat in BASE64_EXEC_PATTERNS):
+                if BASE64_CMD_PATTERN.search(cmd_str):
                     flags.append("BASE64_PAYLOAD")
-                    b64_m = re.search(
-                        r"['\"]?([A-Za-z0-9+/=]{8,})['\"]?\s*\|\s*base64", cmd_str
-                    )
-                    if b64_m:
-                        try:
-                            decoded_payload = base64.b64decode(b64_m.group(1)).decode(
-                                "utf-8", errors="replace"
-                            )
-                        except (ValueError, binascii.Error, TypeError):
-                            decoded_payload = None
+                    decoded_payload = decode_inline_base64(cmd_str)
+                    if decoded_payload:
+                        if has_reverse_shell(decoded_payload):
+                            flags.append("REVERSE_SHELL")
+                        if any(
+                            pat.search(decoded_payload)
+                            for pat in SUSPICIOUS_TMP_PATTERNS
+                        ):
+                            flags.append("FORCED_COMMAND_TMP")
 
-                if is_root and "/home/" in cmd_str:
+                if is_root and any(
+                    extract_executed_user_home_path(part)
+                    for part in (cmd_str, decoded_payload or "")
+                    if part
+                ):
                     flags.append("SYSTEM_KEY_POINTS_TO_USER_HOME")
                     flags.append("CROSS_BOUNDARY_EXECUTION")
 
-            # Check environment injection option
+            # Check environment injection option (may appear multiple times)
             if "environment" in options:
                 flags.append("SSH_ENVIRONMENT_INJECTION")
-                env_str = str(options["environment"])
-                if "LD_PRELOAD" in env_str or "LD_LIBRARY_PATH" in env_str:
+                raw_env = options["environment"]
+                env_vals = raw_env if isinstance(raw_env, list) else [raw_env]
+                if any(
+                    "LD_PRELOAD" in str(ev) or "LD_LIBRARY_PATH" in str(ev)
+                    for ev in env_vals
+                ):
                     flags.append("ENVIRONMENT_LD_PRELOAD")
 
             # Check uncommon comment
             if any(pat.match(comment) for pat in UNCOMMON_COMMENT_PATTERNS):
                 flags.append("UNCOMMON_SSH_KEY_COMMENT")
-
-            # Calculate risk level
-            if (
-                "REVERSE_SHELL" in flags
-                or "FORCED_COMMAND_TMP" in flags
-                or "SYSTEM_KEY_POINTS_TO_USER_HOME" in flags
-                or "ENVIRONMENT_LD_PRELOAD" in flags
-            ):
-                risk_level = RiskLevel.CRITICAL
-            elif (
-                "BASE64_PAYLOAD" in flags
-                or "SSH_FORCED_COMMAND" in flags
-                or "SSH_ENVIRONMENT_INJECTION" in flags
-            ):
-                risk_level = RiskLevel.HIGH
-            elif "ROOT_AUTHORIZED_KEY" in flags or "UNCOMMON_SSH_KEY_COMMENT" in flags:
-                risk_level = RiskLevel.MEDIUM
-            else:
-                risk_level = RiskLevel.INFO
 
             key_fingerprint, key_blob_prefix = get_fingerprint_and_prefix(key_blob)
 
@@ -701,14 +716,15 @@ class LinuxSSHParser:
                 details["environment"] = options["environment"]
 
             self.findings.append(
-                Finding(
-                    category=CATEGORY_AUTHORIZED_KEYS,
-                    risk_level=risk_level,
-                    technique_id=TECHNIQUE_ID,
-                    path=vpath,
-                    details=details,
-                    raw_content=raw_line.strip(),
-                    decoded_payload=decoded_payload,
+                with_evaluated_risk(
+                    Finding(
+                        category=CATEGORY_AUTHORIZED_KEYS,
+                        technique_id=TECHNIQUE_ID,
+                        path=vpath,
+                        details=details,
+                        raw_content=raw_line.strip(),
+                        decoded_payload=decoded_payload,
+                    )
                 )
             )
 

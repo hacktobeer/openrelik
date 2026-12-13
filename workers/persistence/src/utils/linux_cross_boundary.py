@@ -25,24 +25,19 @@ import posixpath
 import re
 from typing import Any
 
+from src.utils.linux_heuristics import (
+    extract_executed_temp_path,
+    extract_executed_user_home_path,
+)
 from src.utils.models import AnalysisTarget, Finding, RiskLevel, normalize_virtual_path
-
-# Regexes for extracting user home directory paths and owners
-QUOTED_HOME_RE: re.Pattern[str] = re.compile(r"""['"](/home/([^/'"]+)/[^'"]+)['"]""")
-UNQUOTED_HOME_RE: re.Pattern[str] = re.compile(r"""(/home/([^/\s"';`]+)/[^\s"';`]+)""")
-
-# Regexes for extracting world-writable temporary directory paths
-QUOTED_TEMP_RE: re.Pattern[str] = re.compile(
-    r"""['"]((?:/tmp|/var/tmp|/dev/shm)/[^'"]+)['"]"""
-)
-UNQUOTED_TEMP_RE: re.Pattern[str] = re.compile(
-    r"""((?:/tmp|/var/tmp|/dev/shm)(?:/[^\s"';`]+)?)"""
-)
 
 SYSTEM_CONFIG_PREFIXES: tuple[str, ...] = (
     "/etc/",
     "/lib/",
     "/usr/lib/",
+)
+
+SPOOL_CRON_PREFIXES: tuple[str, ...] = (
     "/var/spool/cron/",
     "/var/cron/",
 )
@@ -61,6 +56,8 @@ SYSTEM_CANDIDATE_GLOBS: list[str] = [
     "/etc/anacrontab",
     "/var/spool/cron/*",
     "/var/spool/cron/crontabs/*",
+    "/var/cron/*",
+    "/var/cron/tabs/*",
     "/etc/rc.local",
     "/etc/init.d/*",
     "/etc/sudoers",
@@ -70,62 +67,13 @@ SYSTEM_CANDIDATE_GLOBS: list[str] = [
 
 
 def extract_user_home_path(text: str) -> tuple[str, str] | None:
-    """Extract a (/home/<user>/<path>, <user>) tuple from text if present.
-
-    Args:
-        text: Text string (e.g. command line, config content) to inspect.
-
-    Returns:
-        Tuple of (full_path, username) if found, or None.
-    """
-    if not text or "/home/" not in text:
-        return None
-
-    # Check quoted paths first
-    m_quoted = QUOTED_HOME_RE.search(text)
-    if m_quoted:
-        path = m_quoted.group(1).strip()
-        user = m_quoted.group(2).strip()
-        return path, user
-
-    # Check unquoted paths
-    m_unquoted = UNQUOTED_HOME_RE.search(text)
-    if m_unquoted:
-        path = m_unquoted.group(1).strip()
-        while path and path[-1] in ".,:;)":
-            path = path[:-1]
-        user = m_unquoted.group(2).strip()
-        return path, user
-
-    return None
+    """Extract an executed (/home/<user>/<path>, <user>) tuple from text if present."""
+    return extract_executed_user_home_path(text)
 
 
 def extract_temp_path(text: str) -> str | None:
-    """Extract a (/tmp/..., /var/tmp/..., or /dev/shm/...) path from text if present.
-
-    Args:
-        text: Text string to inspect for temporary directory paths.
-
-    Returns:
-        Extracted temporary path string if found, or None.
-    """
-    if not text:
-        return None
-    if not any(tp in text for tp in ("/tmp", "/var/tmp", "/dev/shm")):
-        return None
-
-    m_quoted = QUOTED_TEMP_RE.search(text)
-    if m_quoted:
-        return m_quoted.group(1).strip()
-
-    m_unquoted = UNQUOTED_TEMP_RE.search(text)
-    if m_unquoted:
-        path = m_unquoted.group(1).strip()
-        while path and path[-1] in ".,:;)":
-            path = path[:-1]
-        return path
-
-    return None
+    """Extract an executed (/tmp/..., /var/tmp/..., or /dev/shm/...) path from text if present."""
+    return extract_executed_temp_path(text)
 
 
 def is_system_config_path(path: str) -> bool:
@@ -142,7 +90,23 @@ def is_system_config_path(path: str) -> bool:
     norm = normalize_virtual_path(path)
     if norm.startswith(("/home/", "/root/")):
         return False
+    if norm.startswith(SPOOL_CRON_PREFIXES):
+        return posixpath.basename(norm) == "root"
     return any(norm.startswith(prefix) for prefix in SYSTEM_CONFIG_PREFIXES)
+
+
+_INIT_RC_PATH_RE: re.Pattern[str] = re.compile(
+    r"(?:^|/)(?:init\.d|rc\.local|rc[0-6s]\.d|rc\.d)(?:/|$)"
+)
+_SEARCH_DETAIL_KEYS: tuple[str, ...] = (
+    "target_binary_path",
+    "target_path",
+    "exec_start",
+    "exec",
+    "command",
+    "script",
+    "symlink_target",
+)
 
 
 def _detect_config_type(path: str, category: str = "") -> tuple[str, str, bool, bool]:
@@ -169,10 +133,17 @@ def _detect_config_type(path: str, category: str = "") -> tuple[str, str, bool, 
         return "cross_boundary_cron", "T1053.003", False, True
 
     if (
+        "shell" in cat_lower
+        or norm_path
+        in ("/etc/profile", "/etc/bash.bashrc", "/etc/bashrc", "/etc/zshrc")
+        or norm_path.startswith(("/etc/profile.d/", "/etc/zsh/"))
+    ):
+        return "cross_boundary_shell", "T1546.004", False, False
+
+    if (
         "init" in cat_lower
-        or "rc.local" in norm_path
-        or "init.d" in norm_path
-        or "/rc" in norm_path
+        or "rc_local" in cat_lower
+        or _INIT_RC_PATH_RE.search(norm_path)
     ):
         return "cross_boundary_init", "T1037.004", False, False
 
@@ -191,6 +162,7 @@ def _detect_config_type(path: str, category: str = "") -> tuple[str, str, bool, 
 
     if (
         "ld_preload" in cat_lower
+        or "ld_so_conf" in cat_lower
         or "ld.so.preload" in norm_path
         or "ld.so.conf" in norm_path
     ):
@@ -284,20 +256,27 @@ def _search_finding_for_user_home(finding: Finding) -> tuple[str, str] | None:
     Returns:
         Tuple of (user_home_path, username) if found, or None.
     """
+    target_entry = finding.details.get("target_path")
+    if isinstance(target_entry, str):
+        norm_tp = normalize_virtual_path(target_entry)
+        if norm_tp.startswith("/home/"):
+            parts = norm_tp.split("/")
+            if len(parts) >= 3 and parts[2]:
+                return target_entry.strip(), parts[2]
+        return None
+
     # Check common detail fields first
-    for key in (
-        "target_binary_path",
-        "exec_start",
-        "exec",
-        "command",
-        "script",
-        "working_directory",
-    ):
+    for key in _SEARCH_DETAIL_KEYS:
         val = finding.details.get(key)
         if isinstance(val, str):
             res = extract_user_home_path(val)
             if res:
                 return res
+
+    if finding.decoded_payload:
+        res = extract_user_home_path(finding.decoded_payload)
+        if res:
+            return res
 
     # Check executable lines of raw_content (ignoring comments)
     if finding.raw_content:
@@ -318,19 +297,29 @@ def _search_finding_for_temp_path(finding: Finding) -> str | None:
     Returns:
         Temporary path string if found, or None.
     """
-    for key in (
-        "target_binary_path",
-        "exec_start",
-        "exec",
-        "command",
-        "script",
-        "working_directory",
-    ):
+    target_entry = finding.details.get("target_path")
+    if isinstance(target_entry, str):
+        norm_tp = normalize_virtual_path(target_entry)
+        if norm_tp in (
+            "/tmp",
+            "/var/tmp",
+            "/dev/shm",
+            "/run/shm",
+        ) or norm_tp.startswith(("/tmp/", "/var/tmp/", "/dev/shm/", "/run/shm/")):
+            return target_entry.strip()
+        return None
+
+    for key in _SEARCH_DETAIL_KEYS:
         val = finding.details.get(key)
         if isinstance(val, str):
             res = extract_temp_path(val)
             if res:
                 return res
+
+    if finding.decoded_payload:
+        res = extract_temp_path(finding.decoded_payload)
+        if res:
+            return res
 
     if finding.raw_content:
         for line in _extract_executable_lines(finding.raw_content, finding.path):
@@ -445,13 +434,21 @@ def analyze_cross_boundary(
     """
     results: list[Finding] = list(existing_findings or [])
     handled_paths: set[str] = set()
+    handled_physical: set[str] = set()
 
     # 1. Inspect and enrich existing findings
     for finding in results:
         norm_path = normalize_virtual_path(finding.path)
         handled_paths.add(norm_path)
+        if target is not None:
+            phys = target.get_physical_path(norm_path)
+            if phys is not None:
+                handled_physical.add(phys)
 
-        if not is_system_config_path(norm_path):
+        if (
+            not is_system_config_path(norm_path)
+            or finding.category == "sshd_config_override"
+        ):
             continue
 
         home_res = _search_finding_for_user_home(finding)
@@ -471,16 +468,16 @@ def analyze_cross_boundary(
         for pattern in SYSTEM_CANDIDATE_GLOBS:
             for vpath in target.glob(pattern):
                 norm_v = normalize_virtual_path(vpath)
-                if norm_v not in handled_paths:
+                if is_system_config_path(norm_v) and norm_v not in handled_paths:
                     candidate_paths.add(norm_v)
 
-        # Include any mapped virtual paths residing in system configuration roots
-        for vpath in getattr(target, "virtual_paths", {}):
-            norm_v = normalize_virtual_path(vpath)
-            if is_system_config_path(norm_v) and norm_v not in handled_paths:
-                candidate_paths.add(norm_v)
-
         for vpath in sorted(candidate_paths):
+            phys = target.get_physical_path(vpath)
+            if phys is not None:
+                if phys in handled_physical:
+                    continue
+                handled_physical.add(phys)
+
             content = target.read_text(vpath)
             if not content:
                 continue
@@ -493,118 +490,31 @@ def analyze_cross_boundary(
             home_res = extract_user_home_path(combined_exec)
             if home_res:
                 target_path, target_user = home_res
-                promoted_cat, tech_id, is_systemd, is_cron = _detect_config_type(vpath)
-                details: dict[str, Any] = {
-                    "system_config_path": vpath,
-                    "target_binary_path": target_path,
-                    "target_binary_owner": target_user,
-                    "flags": (
-                        ["SYSTEM_SERVICE_POINTS_TO_USER_HOME", "NON_ROOT_USER_PATH"]
-                        if is_systemd
-                        else [
-                            "CROSS_BOUNDARY_USER_HOME_EXECUTION",
-                            "NON_ROOT_USER_PATH",
-                        ]
-                    ),
-                }
-                if is_systemd:
-                    details["service_name"] = posixpath.basename(vpath)
+                new_finding = Finding(path=vpath, raw_content=content)
+                _enrich_home_finding(new_finding, target_path, target_user)
+                if new_finding.category == "cross_boundary_systemd":
                     exec_val = _extract_exec_start_from_content(content)
                     if exec_val:
-                        details["exec_start"] = exec_val
-                elif is_cron:
-                    details["flags"].append("SYSTEM_CRON_POINTS_TO_USER_HOME")
-
-                new_finding = Finding(
-                    category=promoted_cat,
-                    risk_level=RiskLevel.CRITICAL,
-                    technique_id=tech_id,
-                    path=vpath,
-                    details=details,
-                    raw_content=content,
-                )
+                        new_finding.details["exec_start"] = exec_val
                 results.append(new_finding)
                 handled_paths.add(vpath)
                 continue
 
             temp_res = extract_temp_path(combined_exec)
             if temp_res:
-                promoted_cat, tech_id, is_systemd, is_cron = _detect_config_type(vpath)
-                details = {
-                    "system_config_path": vpath,
-                    "target_binary_path": temp_res,
-                    "flags": (
-                        ["SUSPICIOUS_PATH_TMP", "CROSS_BOUNDARY_TEMP_EXECUTION"]
-                        if is_systemd
-                        else (
-                            ["CRON_EXECUTES_FROM_TMP", "CROSS_BOUNDARY_TEMP_EXECUTION"]
-                            if is_cron
-                            else ["CROSS_BOUNDARY_TEMP_EXECUTION"]
-                        )
-                    ),
-                }
-                if is_systemd:
-                    details["service_name"] = posixpath.basename(vpath)
+                new_finding = Finding(path=vpath, raw_content=content)
+                _enrich_temp_finding(new_finding, temp_res)
+                if new_finding.category == "cross_boundary_systemd":
                     exec_val = _extract_exec_start_from_content(content)
                     if exec_val:
-                        details["exec_start"] = exec_val
-
-                new_finding = Finding(
-                    category=promoted_cat,
-                    risk_level=RiskLevel.CRITICAL,
-                    technique_id=tech_id,
-                    path=vpath,
-                    details=details,
-                    raw_content=content,
-                )
+                        new_finding.details["exec_start"] = exec_val
                 results.append(new_finding)
                 handled_paths.add(vpath)
 
     return results
 
 
-class LinuxCrossBoundaryAnalyzer:
-    """Class wrapper for cross-boundary persistence correlation."""
-
-    def __init__(self, target: AnalysisTarget | None = None) -> None:
-        """Initialize with an optional target.
-
-        Args:
-            target: Optional AnalysisTarget to associate with this instance.
-        """
-        self.target: AnalysisTarget | None = target
-
-    def correlate(
-        self,
-        target: AnalysisTarget | None = None,
-        existing_findings: list[Finding] | None = None,
-    ) -> list[Finding]:
-        """Correlate existing findings or scan target for boundary violations.
-
-        Args:
-            target: Optional target override.
-            existing_findings: Optional list of findings to correlate.
-
-        Returns:
-            List of findings including boundary violation enrichments.
-        """
-        tgt = target or self.target
-        return analyze_cross_boundary(tgt, existing_findings)
-
-    def analyze(self, existing_findings: list[Finding] | None = None) -> list[Finding]:
-        """Analyze configured target for boundary violations.
-
-        Args:
-            existing_findings: Optional list of existing findings to correlate.
-
-        Returns:
-            List of findings with boundary violations analyzed.
-        """
-        return analyze_cross_boundary(self.target, existing_findings)
-
-
 __all__ = [
-    "LinuxCrossBoundaryAnalyzer",
     "analyze_cross_boundary",
     "extract_temp_path",
     "extract_user_home_path",

@@ -16,7 +16,7 @@
 from __future__ import annotations
 
 from src.utils.models import AnalysisTarget
-from src.utils.os_detector import build_analysis_context, detect_os_and_hostname
+from src.utils.os_detector import detect_os_and_hostname
 
 
 def test_detect_os_and_hostname_standard(tmp_path):
@@ -106,17 +106,3 @@ def test_detect_os_from_linux_paths(tmp_path):
     etc_dir.mkdir()
     target_root = AnalysisTarget(root_path=str(tmp_path))
     assert detect_os_and_hostname(target_root)[0] == "linux"
-
-
-def test_build_analysis_context(tmp_path):
-    """Verify build_analysis_context creates an AnalysisContext with all properties."""
-    host_file = tmp_path / "hostname"
-    host_file.write_text("worker-node-42\n")
-
-    target = AnalysisTarget(
-        virtual_paths={"/etc/hostname": str(host_file)},
-    )
-    context = build_analysis_context(target)
-    assert context.target is target
-    assert context.os_name == "linux"
-    assert context.hostname == "worker-node-42"

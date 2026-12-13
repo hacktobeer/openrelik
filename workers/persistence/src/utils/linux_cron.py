@@ -15,149 +15,100 @@
 
 from __future__ import annotations
 
-import base64
-import binascii
 import posixpath
 import re
 from typing import Any
 
-from src.utils.models import AnalysisTarget, Finding, RiskLevel
+from src.utils.linux_heuristics import (
+    extract_executed_temp_path,
+    extract_executed_user_home_path,
+    extract_inline_base64,
+    has_download_cradle,
+    has_obfuscated_command,
+    has_reverse_shell,
+)
+from src.utils.models import AnalysisTarget, Finding
+from src.utils.scoring_engine import with_evaluated_risk
 
 # MITRE ATT&CK Technique ID
 TECHNIQUE_ID: str = "T1053.003"
 
 # Common regex patterns for threat detection in cron jobs
 ENV_VAR_REGEX: re.Pattern[str] = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=")
-TMP_DEV_SHM_REGEX: re.Pattern[str] = re.compile(r"/(?:tmp|var/tmp|dev/shm)(?:/|\b)")
+POSIX_USER_REGEX: re.Pattern[str] = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_.-]*\$?$")
 HIDDEN_PATH_REGEX: re.Pattern[str] = re.compile(r"/\.[a-zA-Z0-9_][a-zA-Z0-9_.-]*")
-USER_HOME_REGEX: re.Pattern[str] = re.compile(r"/home/([^/\s'\">]+)(/[^\s'\">]*)?")
 
-REVERSE_SHELL_REGEX: re.Pattern[str] = re.compile(
-    r"(?:"
-    r"/dev/(?:tcp|udp)/\S+|"
-    r"\b(?:ba|z)?sh\s+-i\b|"
-    r"\b(?:nc|ncat|netcat)(?:\.traditional|\.openbsd)?\s+.*-(?:e|c)\s+|"
-    r"\b(?:nc|ncat|netcat)(?:\.traditional|\.openbsd)?\s+\d{1,3}(?:\.\d{1,3}){3}\s+\d+|"
-    r"\bnc\s+|\bncat\s+|\bnetcat\s+|"
-    r"\bmkfifo\s+|"
-    r"\bsocat\s+|"
-    r"python[0-9.]*\s+-[a-zA-Z]*c.*socket|"
-    r"perl\s+-[a-zA-Z]*e.*socket|"
-    r"ruby\s+-[a-zA-Z]*e.*socket"
-    r")",
-    re.IGNORECASE | re.DOTALL,
+CRON_COMMAND_NAMES: frozenset[str] = frozenset(
+    {
+        "ash",
+        "awk",
+        "base64",
+        "bash",
+        "busybox",
+        "cat",
+        "chmod",
+        "cp",
+        "csh",
+        "curl",
+        "dash",
+        "echo",
+        "env",
+        "eval",
+        "exec",
+        "fetch",
+        "find",
+        "flock",
+        "gawk",
+        "ionice",
+        "ksh",
+        "lua",
+        "mkfifo",
+        "mknod",
+        "mv",
+        "nc",
+        "nc.openbsd",
+        "nc.traditional",
+        "ncat",
+        "netcat",
+        "nice",
+        "nohup",
+        "openssl",
+        "perl",
+        "php",
+        "printf",
+        "python",
+        "python2",
+        "python3",
+        "rm",
+        "ruby",
+        "setsid",
+        "sh",
+        "socat",
+        "su",
+        "sudo",
+        "tar",
+        "tcsh",
+        "telnet",
+        "timeout",
+        "wget",
+        "zsh",
+    }
 )
 
-DOWNLOAD_CRADLE_REGEX: re.Pattern[str] = re.compile(
-    r"(?:"
-    r"(?:curl|wget)\b[^|;\n\r]*\|\s*(?:/bin/)?(?:ba|z)?sh|"
-    r"(?:curl|wget)\b[^|;\n\r]*\|\s*python[0-9.]*|"
-    r"(?:curl|wget)\b[^\n\r]*(?:-O|-o|--output|>)\s*(?:/tmp|/var/tmp|/dev/shm)/|"
-    r"(?:curl|wget)\b[^\n\r]*(?:/tmp|/var/tmp|/dev/shm)/[^\s'\">]+|"
-    r"\bfetch\b[^|;\n\r]*\|\s*(?:/bin/)?(?:ba|z)?sh"
-    r")",
-    re.IGNORECASE,
-)
 
-OBFUSCATION_INDICATORS: re.Pattern[str] = re.compile(
-    r"(?:"
-    r"\\x[0-9a-fA-F]{2}|"
-    r"\\[0-7]{3}|"
-    r"\$\{IFS\}|\$IFS|"
-    r"\beval\s+\$|"
-    r"base64\s+-(?:d|-decode)|"
-    r"b64decode"
-    r")"
-)
-
-
-def _try_b64decode(payload: str) -> str | None:
-    """Attempt to decode a potential base64 string into readable text.
-
-    Args:
-        payload: Base64 candidate string.
-
-    Returns:
-        Decoded UTF-8 string if valid and printable, or None.
-    """
-    try:
-        clean = payload.strip().strip("'\"")
-        missing_padding = len(clean) % 4
-        if missing_padding:
-            clean += "=" * (4 - missing_padding)
-        data = base64.b64decode(clean)
-        text = data.decode("utf-8")
-        if not text.strip():
-            return None
-        printable = sum(1 for c in text if c.isprintable() or c in "\n\r\t")
-        if printable / max(len(text), 1) >= 0.8:
-            return text
-    except (binascii.Error, UnicodeDecodeError, ValueError):
-        pass
-    return None
+def _is_crontab_user_token(candidate: str, remainder: str) -> bool:
+    """Return True when candidate looks like a system-crontab username rather than a command."""
+    if not POSIX_USER_REGEX.match(candidate):
+        return False
+    if candidate.lower() in CRON_COMMAND_NAMES:
+        return False
+    rem = remainder.lstrip()
+    return bool(rem) and not rem.startswith(("-", "|", ">", "<", ";", "&"))
 
 
 def extract_and_decode_base64(text: str) -> tuple[str | None, str | None]:
-    """Extract base64 encoded strings and decode them.
-
-    Args:
-        text: Shell command or script snippet to inspect.
-
-    Returns:
-        Tuple of (raw_base64_string, decoded_payload_string) or (None, None).
-    """
-    # 1. echo '...' | base64 -d
-    pipe_match = re.search(
-        r"(?:echo|printf)\s+(?:-n\s+)?['\"]?([A-Za-z0-9+/=]{8,})['\"]?\s*\|\s*base64(?:\s+-(?:d|-decode))?",
-        text,
-        re.IGNORECASE,
-    )
-    if pipe_match:
-        b64_str = pipe_match.group(1)
-        decoded = _try_b64decode(b64_str)
-        if decoded:
-            return b64_str, decoded
-
-    # 2. base64 -d <<< "..."
-    here_match = re.search(
-        r"base64\s+-(?:d|-decode)[^|]*<<<\s*['\"]?([A-Za-z0-9+/=]{8,})['\"]?",
-        text,
-        re.IGNORECASE,
-    )
-    if here_match:
-        b64_str = here_match.group(1)
-        decoded = _try_b64decode(b64_str)
-        if decoded:
-            return b64_str, decoded
-
-    # 3. Python b64decode('...')
-    py_match = re.search(
-        r"b64decode\(\s*['\"]([A-Za-z0-9+/=]{8,})['\"]\s*\)",
-        text,
-        re.IGNORECASE,
-    )
-    if py_match:
-        b64_str = py_match.group(1)
-        decoded = _try_b64decode(b64_str)
-        if decoded:
-            return b64_str, decoded
-
-    # 4. If 'base64' is referenced in text, check any quoted string
-    if "base64" in text.lower():
-        for candidate in re.findall(r"['\"]([A-Za-z0-9+/=]{12,})['\"]", text):
-            decoded = _try_b64decode(candidate)
-            if decoded:
-                return candidate, decoded
-
-    # 5. Plausible standalone base64 tokens with high length
-    for candidate in re.findall(
-        r"(?:^|[\s\'\"])([A-Za-z0-9+/]{20,}={0,2})(?:[\s\'\"]|$)", text
-    ):
-        decoded = _try_b64decode(candidate)
-        if decoded and len(decoded.strip()) >= 5:
-            return candidate, decoded
-
-    return None, None
+    """Extract and decode inline base64 payloads when a decoder command is present."""
+    return extract_inline_base64(text)
 
 
 class LinuxCronParser:
@@ -190,19 +141,23 @@ class LinuxCronParser:
             findings.extend(self._parse_anacrontab(target, "/etc/anacrontab"))
             processed_paths.add("/etc/anacrontab")
 
-        # 3. User crontabs (/var/spool/cron/crontabs/*, /var/spool/cron/*)
-        for path in target.glob("/var/spool/cron/crontabs/*"):
-            if path not in processed_paths:
-                findings.extend(self._parse_user_crontab(target, path))
-                processed_paths.add(path)
+        # 3. User crontabs (/var/spool/cron/crontabs/*, /var/spool/cron/*, /var/cron/tabs/*, /var/cron/*)
+        for pattern in ("/var/spool/cron/crontabs/*", "/var/cron/tabs/*"):
+            for path in target.glob(pattern):
+                if path not in processed_paths:
+                    findings.extend(self._parse_user_crontab(target, path))
+                    processed_paths.add(path)
 
-        for path in target.glob("/var/spool/cron/*"):
-            # Skip the directory /var/spool/cron/crontabs itself
-            if posixpath.basename(path) == "crontabs":
-                continue
-            if path not in processed_paths:
-                findings.extend(self._parse_user_crontab(target, path))
-                processed_paths.add(path)
+        for pattern, subdir in (
+            ("/var/spool/cron/*", "crontabs"),
+            ("/var/cron/*", "tabs"),
+        ):
+            for path in target.glob(pattern):
+                if posixpath.basename(path) == subdir:
+                    continue
+                if path not in processed_paths:
+                    findings.extend(self._parse_user_crontab(target, path))
+                    processed_paths.add(path)
 
         # 4. Periodic script directories (/etc/cron.hourly/*, etc.)
         for period in ("hourly", "daily", "weekly", "monthly"):
@@ -249,28 +204,26 @@ class LinuxCronParser:
             # Check special schedules: @reboot, @daily, etc.
             if stripped.startswith("@"):
                 parts = stripped.split(None, 2)
-                if len(parts) >= 3:
-                    schedule = parts[0]
+                if len(parts) < 2:
+                    continue
+                schedule = parts[0]
+                if len(parts) >= 3 and _is_crontab_user_token(parts[1], parts[2]):
                     user = parts[1]
                     command = parts[2]
-                elif len(parts) == 2:
-                    schedule = parts[0]
-                    user = "root"
-                    command = parts[1]
                 else:
-                    continue
+                    user = "root"
+                    command = " ".join(parts[1:])
             else:
                 parts = stripped.split(None, 6)
-                if len(parts) >= 7:
-                    schedule = " ".join(parts[:5])
+                if len(parts) < 6:
+                    continue
+                schedule = " ".join(parts[:5])
+                if len(parts) >= 7 and _is_crontab_user_token(parts[5], parts[6]):
                     user = parts[5]
                     command = parts[6]
-                elif len(parts) == 6:
-                    schedule = " ".join(parts[:5])
-                    user = "root"
-                    command = parts[5]
                 else:
-                    continue
+                    user = "root"
+                    command = " ".join(parts[5:])
 
             finding = self._build_finding(
                 virtual_path=virtual_path,
@@ -421,14 +374,27 @@ class LinuxCronParser:
         Returns:
             List containing generated finding if script is present and non-empty.
         """
-        content = target.read_text(virtual_path)
-        if content is None:
+        symlink_target = target.resolve_symlink(virtual_path)
+        if symlink_target == "/dev/null":
             return []
 
-        # Skip empty files or files that are solely whitespace
-        stripped = content.strip()
-        if not stripped:
-            return []
+        content = target.read_text(virtual_path)
+        if content is None:
+            if not symlink_target:
+                return []
+            raw_content = f"symlink -> {symlink_target}"
+            active_body = ""
+        else:
+            if not content.strip() and not symlink_target:
+                return []
+            active_body = "\n".join(
+                line.strip()
+                for line in content.splitlines()
+                if line.strip() and not line.strip().startswith("#")
+            )
+            if not active_body and not symlink_target:
+                return []
+            raw_content = content
 
         user = "root"
         schedule = period
@@ -437,9 +403,6 @@ class LinuxCronParser:
         extra_details: dict[str, Any] = {
             "script_path": virtual_path,
         }
-
-        # Check if virtual_path is a symlink
-        symlink_target = target.resolve_symlink(virtual_path)
         if symlink_target:
             extra_details["symlink_target"] = symlink_target
 
@@ -448,11 +411,11 @@ class LinuxCronParser:
             schedule=schedule,
             user=user,
             command=command,
-            raw_content=content,
+            raw_content=raw_content,
             is_system_context=True,
             default_category="cron_script",
             extra_details=extra_details,
-            script_body=content,
+            script_body=active_body,
         )
         return [finding]
 
@@ -506,9 +469,7 @@ class LinuxCronParser:
             flags.append("BASE64_PAYLOAD")
             flags.append("OBFUSCATED_COMMAND")
 
-        if "OBFUSCATED_COMMAND" not in flags and OBFUSCATION_INDICATORS.search(
-            analysis_text
-        ):
+        if "OBFUSCATED_COMMAND" not in flags and has_obfuscated_command(analysis_text):
             flags.append("OBFUSCATED_COMMAND")
 
         combined_text = analysis_text
@@ -516,15 +477,25 @@ class LinuxCronParser:
             combined_text += f"\n{decoded_payload}"
 
         # 2. Reverse shell detection
-        if REVERSE_SHELL_REGEX.search(combined_text):
+        if has_reverse_shell(combined_text) or re.search(
+            r"\b(?:nc|ncat|netcat)(?:\.traditional|\.openbsd)?\s+\d{1,3}(?:\.\d{1,3}){3}\s+\d+",
+            combined_text,
+        ):
             flags.append("REVERSE_SHELL_PATTERN")
 
         # 3. Download cradle detection
-        if DOWNLOAD_CRADLE_REGEX.search(combined_text):
+        if has_download_cradle(combined_text):
             flags.append("DOWNLOAD_CRADLE")
 
         # 4. Execution from /tmp, /var/tmp, or /dev/shm
-        if TMP_DEV_SHM_REGEX.search(combined_text):
+        symlink_tgt = (
+            str(extra_details.get("symlink_target", "")) if extra_details else ""
+        )
+        if any(
+            extract_executed_temp_path(part)
+            for part in (command, script_body or "", symlink_tgt, decoded_payload or "")
+            if part
+        ):
             flags.append("EXEC_FROM_TMP_OR_DEV_SHM")
 
         # 5. Hidden path execution (/.hidden_file or /.hidden_dir)
@@ -538,13 +509,23 @@ class LinuxCronParser:
             flags.append("REBOOT_PERSISTENCE")
 
         # 7. Cross-boundary execution (/home/* execution under system context)
-        # Applies when system cron executes a script/binary inside /home/<user>/*
-        home_match = USER_HOME_REGEX.search(combined_text)
-        if is_system_context and home_match:
+        home_res: tuple[str, str] | None = None
+        if is_system_context:
+            for part in (
+                command,
+                script_body or "",
+                symlink_tgt,
+                decoded_payload or "",
+            ):
+                if part:
+                    home_res = extract_executed_user_home_path(part)
+                    if home_res:
+                        break
+        if home_res:
             flags.append("SYSTEM_CRON_POINTS_TO_USER_HOME")
             flags.append("NON_ROOT_USER_PATH")
-            details["target_binary_path"] = home_match.group(0)
-            details["target_binary_owner"] = home_match.group(1)
+            details["target_binary_path"] = home_res[0]
+            details["target_binary_owner"] = home_res[1]
 
         # 8. High frequency schedule
         if schedule.strip() == "* * * * *":
@@ -556,43 +537,16 @@ class LinuxCronParser:
         else:
             category = default_category
 
-        # Risk level determination
-        if (
-            "SYSTEM_CRON_POINTS_TO_USER_HOME" in flags
-            or "REVERSE_SHELL_PATTERN" in flags
-        ):
-            risk_level = RiskLevel.CRITICAL
-        elif any(
-            f in flags
-            for f in (
-                "EXEC_FROM_TMP_OR_DEV_SHM",
-                "BASE64_PAYLOAD",
-                "OBFUSCATED_COMMAND",
-                "DOWNLOAD_CRADLE",
-                "HIDDEN_PATH_EXECUTION",
+        return with_evaluated_risk(
+            Finding(
+                id="",
+                category=category,
+                technique_id=TECHNIQUE_ID,
+                path=virtual_path,
+                details=details,
+                raw_content=raw_content,
+                decoded_payload=decoded_payload,
             )
-        ):
-            risk_level = RiskLevel.HIGH
-        elif any(
-            f in flags
-            for f in (
-                "REBOOT_PERSISTENCE",
-                "CRON_SCHEDULE_HIGH_FREQUENCY",
-            )
-        ):
-            risk_level = RiskLevel.MEDIUM
-        else:
-            risk_level = RiskLevel.INFO
-
-        return Finding(
-            id="",
-            category=category,
-            risk_level=risk_level,
-            technique_id=TECHNIQUE_ID,
-            path=virtual_path,
-            details=details,
-            raw_content=raw_content,
-            decoded_payload=decoded_payload,
         )
 
 

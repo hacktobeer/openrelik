@@ -18,7 +18,7 @@ from __future__ import annotations
 import os
 import tempfile
 
-from src.utils.linux_autostart import LinuxAutostartParser, analyze_autostart
+from src.utils.linux_autostart import analyze_autostart
 from src.utils.models import AnalysisTarget, RiskLevel
 
 
@@ -58,9 +58,9 @@ X-GNOME-Autostart-enabled=true
         assert finding.details["hidden"] is False
         assert finding.details["no_display"] is False
         assert finding.details["autostart_enabled"] is True
-        assert finding.details["Hidden"] == "false"
-        assert finding.details["NoDisplay"] == "false"
-        assert finding.details["X-GNOME-Autostart-enabled"] == "true"
+        assert finding.details["hidden"] is False
+        assert finding.details["no_display"] is False
+        assert finding.details["autostart_enabled"] is True
         assert finding.raw_content == content
     finally:
         os.unlink(temp_path)
@@ -341,8 +341,6 @@ X-GNOME-Autostart-enabled=true
         assert finding.details["exec"] == "/usr/libexec/gsd-xsettings"
         assert finding.details["no_display"] is True
         assert finding.details["autostart_enabled"] is True
-        assert finding.details["NoDisplay"] == "true"
-        assert finding.details["X-GNOME-Autostart-enabled"] == "true"
     finally:
         os.unlink(temp_path)
 
@@ -375,7 +373,7 @@ def test_filesystem_root_path_scan():
             )
 
         target = AnalysisTarget(root_path=root_dir)
-        findings = LinuxAutostartParser.parse(target)
+        findings = analyze_autostart(target)
 
         assert len(findings) == 2
         sys_finding = next(
@@ -398,3 +396,23 @@ def test_empty_target_returns_empty_findings():
     target = AnalysisTarget()
     findings = analyze_autostart(target)
     assert findings == []
+
+
+def test_benign_alphanumeric_token_not_flagged_as_base64(tmp_path):
+    """Benign Exec arguments with alphanumeric tokens must not trigger BASE64_PAYLOAD."""
+    desktop = tmp_path / "app.desktop"
+    desktop.write_text(
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        "Name=LegitApp\n"
+        "Exec=/usr/bin/app --token=YWJjZGVm\n",
+        encoding="utf-8",
+    )
+    target = AnalysisTarget(
+        virtual_paths={"/etc/xdg/autostart/app.desktop": str(desktop)}
+    )
+    findings = analyze_autostart(target)
+    assert len(findings) == 1
+    assert "BASE64_PAYLOAD" not in findings[0].details["flags"]
+    assert "OBFUSCATED_COMMAND" not in findings[0].details["flags"]
+    assert findings[0].risk_level == RiskLevel.INFO

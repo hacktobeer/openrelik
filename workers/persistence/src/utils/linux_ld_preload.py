@@ -15,20 +15,9 @@
 
 from __future__ import annotations
 
-from src.utils.models import AnalysisTarget, Finding, RiskLevel, normalize_virtual_path
-
-
-def is_hidden_path(path: str) -> bool:
-    """Check if any path component (directory or filename) is hidden (starts with a dot).
-
-    Args:
-        path: Filesystem path string to test.
-
-    Returns:
-        True if any path segment starts with a dot (excluding '.' and '..'), False otherwise.
-    """
-    parts = [p for p in path.replace("\\", "/").split("/") if p]
-    return any(part.startswith(".") and part not in (".", "..") for part in parts)
+from src.utils.linux_heuristics import has_hidden_path
+from src.utils.models import AnalysisTarget, Finding, normalize_virtual_path
+from src.utils.scoring_engine import with_evaluated_risk
 
 
 def is_untrusted_library_dir(path: str) -> bool:
@@ -51,7 +40,7 @@ def is_untrusted_library_dir(path: str) -> bool:
     norm = normalize_virtual_path(cleaned)
 
     # Hidden directories or paths (e.g. /.hidden, /usr/lib/.secret, /.)
-    if is_hidden_path(norm) or "/." in cleaned:
+    if has_hidden_path(norm) or "/." in cleaned:
         return True
 
     untrusted_prefixes = (
@@ -108,40 +97,35 @@ def _parse_ld_so_preload(target: AnalysisTarget) -> list[Finding]:
 
             norm_path = normalize_virtual_path(entry_path)
             flags = ["LD_SO_PRELOAD_ENTRY"]
-            is_critical = False
 
             # Check if .so resides in /home/*
             if norm_path.startswith("/home/") or norm_path == "/home":
                 flags.append("SYSTEM_LD_PRELOAD_POINTS_TO_USER_HOME")
                 flags.append("NON_ROOT_USER_PATH")
-                is_critical = True
 
             # Check if .so resides in /tmp, /var/tmp, /dev/shm
             if norm_path.startswith(
                 ("/tmp/", "/var/tmp/", "/dev/shm/")
             ) or norm_path in ("/tmp", "/var/tmp", "/dev/shm"):
                 flags.append("EXEC_FROM_TMP_OR_DEV_SHM")
-                is_critical = True
 
             # Check if .so resides in a hidden path
-            if is_hidden_path(norm_path) or "/." in entry_path:
+            if has_hidden_path(norm_path) or "/." in entry_path:
                 flags.append("HIDDEN_PATH_EXECUTION")
-                is_critical = True
-
-            risk_level = RiskLevel.CRITICAL if is_critical else RiskLevel.HIGH
 
             findings.append(
-                Finding(
-                    category="ld_preload_hijack",
-                    risk_level=risk_level,
-                    technique_id="T1574.006",
-                    path=preload_path,
-                    details={
-                        "library_path": entry_path,
-                        "target_path": entry_path,
-                        "flags": flags,
-                    },
-                    raw_content=line.strip(),
+                with_evaluated_risk(
+                    Finding(
+                        category="ld_preload_hijack",
+                        technique_id="T1574.006",
+                        path=preload_path,
+                        details={
+                            "library_path": entry_path,
+                            "target_path": entry_path,
+                            "flags": flags,
+                        },
+                        raw_content=line.strip(),
+                    )
                 )
             )
 
@@ -212,21 +196,22 @@ def _parse_ld_so_conf(target: AnalysisTarget) -> list[Finding]:
                         ("/tmp/", "/var/tmp/", "/dev/shm/")
                     ) or norm_dir in ("/tmp", "/var/tmp", "/dev/shm"):
                         flags.append("EXEC_FROM_TMP_OR_DEV_SHM")
-                    if is_hidden_path(norm_dir) or "/." in dir_path:
+                    if has_hidden_path(norm_dir) or "/." in dir_path:
                         flags.append("HIDDEN_PATH_EXECUTION")
 
                     findings.append(
-                        Finding(
-                            category="ld_so_conf_hijack",
-                            risk_level=RiskLevel.HIGH,
-                            technique_id="T1574.006",
-                            path=current_file,
-                            details={
-                                "directory": dir_path,
-                                "target_path": dir_path,
-                                "flags": flags,
-                            },
-                            raw_content=line.strip(),
+                        with_evaluated_risk(
+                            Finding(
+                                category="ld_so_conf_hijack",
+                                technique_id="T1574.006",
+                                path=current_file,
+                                details={
+                                    "directory": dir_path,
+                                    "target_path": dir_path,
+                                    "flags": flags,
+                                },
+                                raw_content=line.strip(),
+                            )
                         )
                     )
 
@@ -252,25 +237,7 @@ def analyze_ld_preload(target: AnalysisTarget) -> list[Finding]:
     return findings
 
 
-class LinuxLdPreloadParser:
-    """Parser class interface for dynamic linker preloading persistence."""
-
-    @staticmethod
-    def parse(target: AnalysisTarget) -> list[Finding]:
-        """Parse dynamic linker preloading persistence artifacts.
-
-        Args:
-            target: The AnalysisTarget to inspect.
-
-        Returns:
-            List of detected persistence findings.
-        """
-        return analyze_ld_preload(target)
-
-
 __all__ = [
-    "LinuxLdPreloadParser",
     "analyze_ld_preload",
-    "is_hidden_path",
     "is_untrusted_library_dir",
 ]

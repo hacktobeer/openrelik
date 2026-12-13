@@ -13,7 +13,7 @@ Implements idea.md.
 - Create the `openrelik-worker-persistence` worker in `workers/persistence/` with Celery app setup (`src/app.py`), task definition (`src/tasks.py`), container build (`Dockerfile`), marketplace metadata (`openrelik.yaml`), and `uv` project configuration (`pyproject.toml`, `uv.lock`).
 - Implement `AnalysisTarget` and `PathTraversalSecurityError` in `src/utils/models.py` and dual-input target resolution (`resolve_targets`) in `src/utils/target_resolver.py` supporting mounted disk images via `BlockDevice` as well as extracted or standalone files via `original_path` mapping and filename/content heuristics.
 - Implement OS and hostname detection in `src/utils/os_detector.py`.
-- Implement eight Linux persistence vector parsers (`linux_systemd.py`, `linux_cron.py`, `linux_shell_profiles.py`, `linux_ssh.py`, `linux_init.py`, `linux_ld_preload.py`, `linux_pam_sudoers.py`, `linux_autostart.py`), cross-boundary execution correlation (`linux_cross_boundary.py`), and the Linux analysis coordinator (`linux_analyzer.py`).
+- Implement eight Linux persistence vector parsers (`linux_systemd.py`, `linux_cron.py`, `linux_shell_profiles.py`, `linux_ssh.py`, `linux_init.py`, `linux_ld_preload.py`, `linux_pam_sudoers.py`, `linux_autostart.py`), shared threat heuristics (`linux_heuristics.py`), cross-boundary execution correlation (`linux_cross_boundary.py`), and the Linux analysis coordinator (`linux_analyzer.py`).
 - Implement risk evaluation, deduplication, and sequential finding ID assignment in `src/utils/scoring_engine.py`.
 - Implement report generation in `src/utils/report_generator.py` producing both `persistence_report.json` (`openrelik:persistence:report:json`) and an OpenRelik Markdown `Report`.
 - Support `min_risk_level` and `include_raw_content` task configuration options in `src/tasks.py`.
@@ -23,7 +23,7 @@ Implements idea.md.
 ## Requirements
 
 - R1: `workers/persistence/` is structured as an OpenRelik Celery worker package (`openrelik-worker-persistence`) with `Dockerfile`, `openrelik.yaml`, `pyproject.toml`, `uv.lock`, `README.md`, `src/app.py`, and `src/tasks.py` registering task `openrelik-worker-persistence.tasks.persistence`.
-- R2: `src/utils/models.py` defines `RiskLevel` (`CRITICAL`, `HIGH`, `MEDIUM`, `INFO`), `Finding`, `ReportMeta`, `AnalysisContext`, `AnalysisTarget`, and `PathTraversalSecurityError`, enforcing via `os.path.commonpath` that file reads and resolved symlinks never escape `root_path` and capping file reads at `max_bytes` (default 1 MiB).
+- R2: `src/utils/models.py` defines `RiskLevel` (`CRITICAL`, `HIGH`, `MEDIUM`, `INFO`), `Finding`, `ReportMeta`, `AnalysisTarget`, and `PathTraversalSecurityError`, enforcing via `os.path.commonpath` that file reads and resolved symlinks never escape `root_path` and capping file reads at `max_bytes` (default 1 MiB).
 - R3: `src/utils/target_resolver.py` resolves disk images (identified via `is_disk_image`) by mounting partitions with `BlockDevice(image_path=..., min_partition_size=1)` and always calling `bd.umount()` in a `finally` block, and resolves extracted or standalone files into an `AnalysisTarget` using `original_path` metadata or filename and content heuristics.
 - R4: `src/utils/os_detector.py` detects the target OS family and reads the hostname from `/etc/hostname` (with fallbacks to `/etc/os-release`, `/usr/lib/os-release`, `/etc/lsb-release`, and `"unknown"`).
 - R5: The Linux persistence parsers inspect and extract findings with MITRE ATT&CK technique IDs and heuristic flags for:

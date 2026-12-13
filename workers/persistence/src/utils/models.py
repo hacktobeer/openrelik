@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import fnmatch
 import os
 import posixpath
 import re
@@ -142,6 +143,55 @@ def safe_resolve_path(root_path: str, virtual_path: str) -> str:
     return full_path
 
 
+def _safe_resolve_contained_path(root_path: str, virtual_path: str) -> str | None:
+    """Resolve virtual_path inside root_path, following in-root symlinks safely.
+
+    Resolves intermediate and final symlinks (including absolute symlinks
+    rooted at the disk image) component-by-component with a hop limit so
+    mounted image symlinks stay contained within root_path.
+
+    Returns the resolved real physical path if it exists and stays within
+    root_path, or None otherwise.
+    """
+    try:
+        # Reject explicit path traversal segments before normalizing.
+        safe_resolve_path(root_path, virtual_path)
+        root_real = os.path.realpath(os.path.abspath(root_path))
+        remaining = [p for p in normalize_virtual_path(virtual_path).split("/") if p]
+        resolved_parts: list[str] = []
+        hops = 0
+
+        while remaining:
+            part = remaining.pop(0)
+            candidate_vpath = "/" + "/".join([*resolved_parts, part])
+            physical_path = safe_resolve_path(root_path, candidate_vpath)
+            if os.path.islink(physical_path):
+                hops += 1
+                if hops > 20:
+                    return None
+                link_target = os.readlink(physical_path)
+                parent_vdir = "/" + "/".join(resolved_parts)
+                target_vpath = _resolve_virtual_symlink_target(parent_vdir, link_target)
+                if target_vpath is None:
+                    return None
+                target_parts = [p for p in target_vpath.split("/") if p]
+                resolved_parts = []
+                remaining = target_parts + remaining
+            else:
+                resolved_parts.append(part)
+
+        final_vpath = "/" + "/".join(resolved_parts)
+        final_phys = safe_resolve_path(root_path, final_vpath)
+        full_real = os.path.realpath(final_phys)
+        if os.path.commonpath([root_real, full_real]) != root_real:
+            return None
+        if not os.path.exists(full_real):
+            return None
+        return full_real
+    except (PathTraversalSecurityError, OSError):
+        return None
+
+
 def safe_read_bytes(
     root_path: str,
     virtual_path: str,
@@ -161,57 +211,16 @@ def safe_read_bytes(
         Bytes read from file, or None if file does not exist, is a directory,
         or cannot be accessed safely.
     """
+    full_real = _safe_resolve_contained_path(root_path, virtual_path)
+    if full_real is None:
+        return None
     try:
-        current_vpath = normalize_virtual_path(virtual_path)
-        for _ in range(10):
-            physical_path = safe_resolve_path(root_path, current_vpath)
-            if os.path.islink(physical_path):
-                resolved_vpath = safe_resolve_symlink(root_path, current_vpath)
-                if resolved_vpath is None or resolved_vpath == current_vpath:
-                    return None
-                current_vpath = resolved_vpath
-            else:
-                break
-        else:
-            return None
-
-        # Once resolved to a non-symlink file inside the image, ensure that any
-        # parent directory symlink on the host didn't escape root_path.
-        root_real = os.path.realpath(os.path.abspath(root_path))
-        full_real = os.path.realpath(physical_path)
-        if os.path.commonpath([root_real, full_real]) != root_real:
-            return None
         if not os.path.isfile(full_real):
             return None
         with open(full_real, "rb") as f:
             return f.read(max_bytes)
-    except (PathTraversalSecurityError, OSError):
+    except OSError:
         return None
-
-
-def safe_read_text(
-    root_path: str,
-    virtual_path: str,
-    max_bytes: int = 1_048_576,
-    encoding: str = "utf-8",
-    errors: str = "replace",
-) -> str | None:
-    """Safely read text content of a file within root_path up to max_bytes.
-
-    Args:
-        root_path: Local filesystem path representing root directory.
-        virtual_path: Virtual path of the file to read.
-        max_bytes: Maximum number of bytes to read.
-        encoding: Text encoding to use.
-        errors: Error handling scheme for decoding.
-
-    Returns:
-        Decoded text string, or None if file cannot be read safely.
-    """
-    data = safe_read_bytes(root_path, virtual_path, max_bytes=max_bytes)
-    if data is None:
-        return None
-    return data.decode(encoding=encoding, errors=errors)
 
 
 def _resolve_virtual_symlink_target(parent_vdir: str, target: str) -> str | None:
@@ -258,13 +267,28 @@ def safe_resolve_symlink(root_path: str, virtual_path: str) -> str | None:
         target is invalid, or target escapes root_path.
     """
     try:
-        physical_path = safe_resolve_path(root_path, virtual_path)
+        safe_resolve_path(root_path, virtual_path)
+        norm_vpath = normalize_virtual_path(virtual_path)
+        parent_vdir = posixpath.dirname(norm_vpath)
+        leaf = posixpath.basename(norm_vpath)
+        if not leaf:
+            return None
+
+        parent_real = _safe_resolve_contained_path(root_path, parent_vdir)
+        if parent_real is None:
+            return None
+
+        physical_path = os.path.join(parent_real, leaf)
         if not os.path.islink(physical_path):
             return None
 
         target = os.readlink(physical_path)
-        parent_vdir = posixpath.dirname(normalize_virtual_path(virtual_path))
-        resolved_vpath = _resolve_virtual_symlink_target(parent_vdir, target)
+        root_real = os.path.realpath(os.path.abspath(root_path))
+        rel_parent = os.path.relpath(parent_real, root_real)
+        real_parent_vdir = (
+            "/" if rel_parent == "." else normalize_virtual_path(rel_parent)
+        )
+        resolved_vpath = _resolve_virtual_symlink_target(real_parent_vdir, target)
         if resolved_vpath is None:
             return None
 
@@ -378,12 +402,7 @@ class AnalysisTarget:
             if os.path.exists(phys):
                 return phys
         if self.root_path:
-            try:
-                phys = safe_resolve_path(self.root_path, norm_vpath)
-                if os.path.exists(phys):
-                    return phys
-            except (PathTraversalSecurityError, OSError):
-                return None
+            return _safe_resolve_contained_path(self.root_path, norm_vpath)
         return None
 
     def exists(self, virtual_path: str) -> bool:
@@ -468,35 +487,38 @@ class AnalysisTarget:
         if self.root_path and os.path.isdir(self.root_path):
             root_abs = os.path.abspath(self.root_path)
             prefix_vdir = _glob_literal_prefix(norm_pattern)
-            walk_root = os.path.abspath(os.path.join(root_abs, prefix_vdir.lstrip("/")))
+            walk_root = _safe_resolve_contained_path(root_abs, prefix_vdir)
 
-            # Only walk when the scoped root is contained within the target
-            # root once symlinks are resolved.
-            root_real = os.path.realpath(root_abs)
-            walk_real = os.path.realpath(walk_root)
-            if (
-                os.path.exists(walk_root)
-                and os.path.commonpath([root_real, walk_real]) == root_real
-            ):
+            if walk_root and os.path.isdir(walk_root):
                 parts = [p for p in norm_pattern.split("/") if p]
+                prefix_parts = [p for p in prefix_vdir.split("/") if p]
                 has_double_star = "**" in parts
                 max_depth = len(parts) - 1 if not has_double_star else None
 
                 for dirpath, dirnames, filenames in os.walk(
                     walk_root, followlinks=False
                 ):
-                    rel_dir = os.path.relpath(dirpath, root_abs)
-                    rel_dir_parts = [p for p in rel_dir.split(os.sep) if p and p != "."]
+                    rel_from_walk = os.path.relpath(dirpath, walk_root)
+                    sub_parts = [
+                        p for p in rel_from_walk.split(os.sep) if p and p != "."
+                    ]
+                    rel_dir_parts = prefix_parts + sub_parts
 
-                    # Prune recursion if current directory is at or beyond the
-                    # maximum depth where matched files can reside.
-                    if max_depth is not None and len(rel_dir_parts) >= max_depth:
-                        dirnames.clear()
+                    # Prune recursion beyond max depth or into subdirectories
+                    # that cannot match the next pattern segment.
+                    if max_depth is not None:
+                        if len(rel_dir_parts) >= max_depth:
+                            dirnames.clear()
+                        else:
+                            next_seg = parts[len(rel_dir_parts)]
+                            dirnames[:] = [
+                                d for d in dirnames if fnmatch.fnmatchcase(d, next_seg)
+                            ]
 
                     for fname in filenames:
-                        full_phys = os.path.join(dirpath, fname)
-                        rel = os.path.relpath(full_phys, root_abs)
-                        vpath = normalize_virtual_path(rel)
+                        vpath = normalize_virtual_path(
+                            "/".join([*rel_dir_parts, fname])
+                        )
                         if pattern_re.match(vpath):
                             matches.add(vpath)
 
@@ -526,30 +548,14 @@ class AnalysisTarget:
         return None
 
 
-# Alias ArtifactTarget to AnalysisTarget for interchangeable naming across modules
-ArtifactTarget = AnalysisTarget
-
-
-@dataclass
-class AnalysisContext:
-    """Forensic context carrying analysis target, detected OS, and host information."""
-
-    target: AnalysisTarget
-    os_name: str = "linux"
-    hostname: str = "unknown"
-
-
 __all__ = [
-    "AnalysisContext",
     "AnalysisTarget",
-    "ArtifactTarget",
     "Finding",
     "PathTraversalSecurityError",
     "ReportMeta",
     "RiskLevel",
     "normalize_virtual_path",
     "safe_read_bytes",
-    "safe_read_text",
     "safe_resolve_path",
     "safe_resolve_symlink",
 ]

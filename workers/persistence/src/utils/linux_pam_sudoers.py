@@ -19,7 +19,9 @@ import posixpath
 import re
 from typing import Any
 
-from src.utils.models import AnalysisTarget, Finding, RiskLevel
+from src.utils.linux_heuristics import has_hidden_path
+from src.utils.models import AnalysisTarget, Finding
+from src.utils.scoring_engine import with_evaluated_risk
 
 SUDOERS_TECHNIQUE_ID: str = "T1548.003"
 SUDOERS_CATEGORY: str = "sudoers_privilege_persistence"
@@ -54,20 +56,6 @@ def _is_tmp_or_dev_shm(path: str) -> bool:
     return clean in ("/tmp", "/var/tmp", "/dev/shm") or clean.startswith(
         ("/tmp/", "/var/tmp/", "/dev/shm/")
     )
-
-
-def _is_hidden_path(path: str) -> bool:
-    """Check if path or any parent directory segment is hidden.
-
-    Args:
-        path: Path string to test.
-
-    Returns:
-        True if any path segment starts with a dot (excluding '.' and '..'), False otherwise.
-    """
-    clean = path.replace("\\", "/").strip("\"'")
-    parts = [p for p in clean.split("/") if p]
-    return any(p.startswith(".") and p not in (".", "..") for p in parts)
 
 
 def _join_multiline(text: str) -> list[tuple[int, str]]:
@@ -123,7 +111,12 @@ def _parse_sudoers_file(target: AnalysisTarget, file_path: str) -> list[Finding]
 
     for line_num, line in logical_lines:
         line_clean = line.strip()
-        if not line_clean or line_clean.startswith("#"):
+        if not line_clean or (
+            line_clean.startswith("#") and not re.match(r"^#\d+\b", line_clean)
+        ):
+            continue
+        line_clean = re.sub(r"\s+#(?!\d).*$", "", line_clean).strip()
+        if not line_clean:
             continue
 
         # 1. Defaults entries
@@ -141,24 +134,20 @@ def _parse_sudoers_file(target: AnalysisTarget, file_path: str) -> list[Finding]
                 defaults_flags.append("SUDOERS_NO_AUTHENTICATE")
 
             if defaults_flags:
-                if "SUDOERS_ENV_KEEP_LD_PRELOAD" in defaults_flags:
-                    risk = RiskLevel.CRITICAL
-                else:
-                    risk = RiskLevel.HIGH
-
-                finding = Finding(
-                    category=SUDOERS_CATEGORY,
-                    risk_level=risk,
-                    technique_id=SUDOERS_TECHNIQUE_ID,
-                    path=file_path,
-                    details={
-                        "flags": defaults_flags,
-                        "line_number": line_num,
-                        "rule": line_clean,
-                        "system_config_path": file_path,
-                        "entry_type": "Defaults",
-                    },
-                    raw_content=line,
+                finding = with_evaluated_risk(
+                    Finding(
+                        category=SUDOERS_CATEGORY,
+                        technique_id=SUDOERS_TECHNIQUE_ID,
+                        path=file_path,
+                        details={
+                            "flags": defaults_flags,
+                            "line_number": line_num,
+                            "rule": line_clean,
+                            "system_config_path": file_path,
+                            "entry_type": "Defaults",
+                        },
+                        raw_content=line,
+                    )
                 )
                 findings.append(finding)
             continue
@@ -175,10 +164,17 @@ def _parse_sudoers_file(target: AnalysisTarget, file_path: str) -> list[Finding]
         if re.search(r"!\s*authenticate\b", line_clean, re.IGNORECASE):
             rule_flags.append("SUDOERS_NO_AUTHENTICATE")
 
-        # Inspect tokens for path destinations
-        tokens = line_clean.split()
+        # Inspect tokens for path destinations (split on whitespace and commas,
+        # and strip sudoers tag prefixes such as NOPASSWD: attached to paths).
+        tokens = re.split(r"[\s,]+", line_clean)
         for tok in tokens:
-            clean_tok = tok.strip("(),:\"'")
+            stripped_tag = re.sub(
+                r"^(?:(?:NO)?(?:PASSWD|EXEC|SETENV|LOG_INPUT|LOG_OUTPUT|MAIL|FOLLOW):)+",
+                "",
+                tok,
+                flags=re.IGNORECASE,
+            )
+            clean_tok = stripped_tag.strip("(),:\"'")
             if _is_user_home(clean_tok):
                 if "SYSTEM_SUDOERS_POINTS_TO_USER_HOME" not in rule_flags:
                     rule_flags.extend(
@@ -193,19 +189,6 @@ def _parse_sudoers_file(target: AnalysisTarget, file_path: str) -> list[Finding]
                     target_binary_path = clean_tok
 
         if rule_flags:
-            if (
-                "SYSTEM_SUDOERS_POINTS_TO_USER_HOME" in rule_flags
-                or "EXEC_FROM_TMP_OR_DEV_SHM" in rule_flags
-            ):
-                risk = RiskLevel.CRITICAL
-            elif (
-                "SUDOERS_NOPASSWD" in rule_flags
-                or "SUDOERS_NO_AUTHENTICATE" in rule_flags
-            ):
-                risk = RiskLevel.HIGH
-            else:
-                risk = RiskLevel.MEDIUM
-
             user_spec = tokens[0] if tokens else "unknown"
 
             details: dict[str, Any] = {
@@ -219,13 +202,14 @@ def _parse_sudoers_file(target: AnalysisTarget, file_path: str) -> list[Finding]
             if target_binary_path:
                 details["target_binary_path"] = target_binary_path
 
-            finding = Finding(
-                category=SUDOERS_CATEGORY,
-                risk_level=risk,
-                technique_id=SUDOERS_TECHNIQUE_ID,
-                path=file_path,
-                details=details,
-                raw_content=line,
+            finding = with_evaluated_risk(
+                Finding(
+                    category=SUDOERS_CATEGORY,
+                    technique_id=SUDOERS_TECHNIQUE_ID,
+                    path=file_path,
+                    details=details,
+                    raw_content=line,
+                )
             )
             findings.append(finding)
 
@@ -249,10 +233,14 @@ def _parse_pam_file(target: AnalysisTarget, file_path: str) -> list[Finding]:
     findings: list[Finding] = []
     logical_lines = _join_multiline(content)
     service_name = posixpath.basename(file_path)
+    prev_requisite_deny: dict[str, bool] = {}
 
     for line_num, line in logical_lines:
         line_clean = line.strip()
         if not line_clean or line_clean.startswith("#"):
+            continue
+        line_clean = re.sub(r"\s+#(?!\d).*$", "", line_clean).strip()
+        if not line_clean:
             continue
 
         tokens = line_clean.split()
@@ -300,11 +288,21 @@ def _parse_pam_file(target: AnalysisTarget, file_path: str) -> list[Finding]:
         if module_base == "pam_exec.so" or module_path.endswith("pam_exec.so"):
             pam_flags.append("PAM_EXEC_HOOK")
 
-        # Check pam_permit.so in auth or account stacks (authentication bypass)
+        # Check pam_permit.so in auth or account stacks (skip stock Debian/Ubuntu
+        # pam-auth-update fallback immediately following requisite pam_deny.so)
+        is_guarded_permit = control.lower() == "required" and prev_requisite_deny.get(
+            module_type, False
+        )
         if (
-            module_base == "pam_permit.so" or module_path.endswith("pam_permit.so")
-        ) and module_type in ("auth", "account"):
+            (module_base == "pam_permit.so" or module_path.endswith("pam_permit.so"))
+            and module_type in ("auth", "account")
+            and not is_guarded_permit
+        ):
             pam_flags.append("PAM_PERMIT_AUTH_BYPASS")
+
+        prev_requisite_deny[module_type] = control.lower() == "requisite" and (
+            module_base == "pam_deny.so" or module_path.endswith("pam_deny.so")
+        )
 
         # Inspect module path and arguments for suspicious paths
         candidate_paths = [module_path] + [
@@ -326,24 +324,13 @@ def _parse_pam_file(target: AnalysisTarget, file_path: str) -> list[Finding]:
                 if target_binary_path is None:
                     target_binary_path = clean_p
 
-            if _is_hidden_path(clean_p):
+            if has_hidden_path(clean_p):
                 if "HIDDEN_PATH_EXECUTION" not in pam_flags:
                     pam_flags.append("HIDDEN_PATH_EXECUTION")
                 if target_binary_path is None:
                     target_binary_path = clean_p
 
         if pam_flags:
-            if (
-                "PAM_PERMIT_AUTH_BYPASS" in pam_flags
-                or "SYSTEM_PAM_POINTS_TO_USER_HOME" in pam_flags
-                or "EXEC_FROM_TMP_OR_DEV_SHM" in pam_flags
-            ):
-                risk = RiskLevel.CRITICAL
-            elif "PAM_EXEC_HOOK" in pam_flags or "HIDDEN_PATH_EXECUTION" in pam_flags:
-                risk = RiskLevel.HIGH
-            else:
-                risk = RiskLevel.MEDIUM
-
             details: dict[str, Any] = {
                 "flags": pam_flags,
                 "line_number": line_num,
@@ -357,13 +344,14 @@ def _parse_pam_file(target: AnalysisTarget, file_path: str) -> list[Finding]:
             if target_binary_path:
                 details["target_binary_path"] = target_binary_path
 
-            finding = Finding(
-                category=PAM_CATEGORY,
-                risk_level=risk,
-                technique_id=PAM_TECHNIQUE_ID,
-                path=file_path,
-                details=details,
-                raw_content=line,
+            finding = with_evaluated_risk(
+                Finding(
+                    category=PAM_CATEGORY,
+                    technique_id=PAM_TECHNIQUE_ID,
+                    path=file_path,
+                    details=details,
+                    raw_content=line,
+                )
             )
             findings.append(finding)
 
@@ -393,9 +381,6 @@ def analyze_pam_sudoers(target: AnalysisTarget) -> list[Finding]:
         if p.endswith("/"):
             continue
         sudoers_files.add(p)
-    for vp in target.virtual_paths:
-        if "sudoers" in vp.lower():
-            sudoers_files.add(vp)
 
     for sf in sorted(sudoers_files):
         findings.extend(_parse_sudoers_file(target, sf))
@@ -406,9 +391,6 @@ def analyze_pam_sudoers(target: AnalysisTarget) -> list[Finding]:
         if p.endswith("/"):
             continue
         pam_files.add(p)
-    for vp in target.virtual_paths:
-        if "/pam.d/" in vp or vp.startswith("pam.d/"):
-            pam_files.add(vp)
 
     for pf in sorted(pam_files):
         findings.extend(_parse_pam_file(target, pf))
@@ -416,39 +398,10 @@ def analyze_pam_sudoers(target: AnalysisTarget) -> list[Finding]:
     return findings
 
 
-class LinuxPamSudoersParser:
-    """Parser class for Linux sudoers configuration and PAM authentication modules."""
-
-    @classmethod
-    def parse(cls, target: AnalysisTarget) -> list[Finding]:
-        """Parse sudoers and PAM files on the target.
-
-        Args:
-            target: The AnalysisTarget to inspect.
-
-        Returns:
-            List of detected findings.
-        """
-        return analyze_pam_sudoers(target)
-
-    @classmethod
-    def parse_target(cls, target: AnalysisTarget) -> list[Finding]:
-        """Classmethod helper to parse an AnalysisTarget directly.
-
-        Args:
-            target: AnalysisTarget instance to parse.
-
-        Returns:
-            List of detected findings.
-        """
-        return analyze_pam_sudoers(target)
-
-
 __all__ = [
     "PAM_CATEGORY",
     "PAM_TECHNIQUE_ID",
     "SUDOERS_CATEGORY",
     "SUDOERS_TECHNIQUE_ID",
-    "LinuxPamSudoersParser",
     "analyze_pam_sudoers",
 ]

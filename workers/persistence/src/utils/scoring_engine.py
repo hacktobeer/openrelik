@@ -16,8 +16,10 @@
 from __future__ import annotations
 
 import json
+import posixpath
 from typing import Any
 
+from src.utils.linux_heuristics import extract_executed_temp_path
 from src.utils.models import Finding, RiskLevel
 
 CRITICAL_FLAGS: set[str] = {
@@ -34,62 +36,51 @@ CRITICAL_FLAGS: set[str] = {
     "CROSS_BOUNDARY_EXECUTION",
     "CROSS_BOUNDARY_TEMP_EXECUTION",
     "LD_SO_PRELOAD_ENTRY",
-    "LD_PRELOAD_FILE_PRESENT",
-    "PRELOAD_SHARED_OBJECT_IN_USER_PATH",
     "REVERSE_SHELL_PATTERN",
     "REVERSE_SHELL",
-    "CRON_REVERSE_SHELL",
     "PAM_PERMIT_AUTH_BYPASS",
     "SUDOERS_ENV_KEEP_LD_PRELOAD",
     "ENVIRONMENT_LD_PRELOAD",
     "FORCED_COMMAND_TMP",
+    "KEYS_FILE_IN_TMP",
+    "COMMAND_IN_TMP",
+    "COMMAND_IN_USER_HOME",
 }
 
 HIGH_FLAGS: set[str] = {
     "BASE64_PAYLOAD",
     "OBFUSCATED_COMMAND",
     "DOWNLOAD_CRADLE",
-    "CURL_PIPE_EXEC",
-    "CRON_DOWNLOAD_AND_EXECUTE",
     "PROMPT_COMMAND_HOOK",
-    "PROMPT_COMMAND_INJECTION",
     "SUDOERS_NOPASSWD",
-    "SUDOERS_NOPASSWD_ALL",
-    "SUDOERS_TARGETS_USER_DIR",
+    "SUDOERS_NO_AUTHENTICATE",
     "SSH_FORCED_COMMAND",
     "SSHD_AUTHORIZED_KEYS_COMMAND",
+    "SSHD_PERMIT_EMPTY_PASSWORDS",
+    "SSH_ENVIRONMENT_INJECTION",
     "PAM_EXEC_HOOK",
     "HIDDEN_PATH_EXECUTION",
-    "HIDDEN_FILE_OR_DIR",
-    "SUSPICIOUS_SCRIPT_EXECUTION",
-    "NETWORK_UTILITY_IN_EXEC",
+    "EXEC_FROM_TMP_OR_DEV_SHM",
+    "SUSPICIOUS_PATH_TMP",
+    "CRON_EXECUTES_FROM_TMP",
+    "SUSPICIOUS_SHELL_EXECUTION",
+    "SUSPICIOUS_ALIAS_OR_FUNCTION",
+    "LD_CONF_UNTRUSTED_PATH",
+    "KEYS_FILE_IN_USER_HOME",
 }
 
 MEDIUM_FLAGS: set[str] = {
     "ROOT_AUTHORIZED_KEY",
-    "ROOT_SSH_KEY_ADDED",
     "SSHD_PERMIT_ROOT_LOGIN",
-    "USER_SYSTEMD_UNIT",
+    "SSHD_CUSTOM_AUTHORIZED_KEYS_FILE",
+    "USER_LINGER_ENABLED",
     "USER_XDG_AUTOSTART",
     "RC_LOCAL_ACTIVE_COMMANDS",
-    "RC_LOCAL_ACTIVE_PAYLOAD",
+    "SUSPICIOUS_INIT_SCRIPT",
     "REBOOT_PERSISTENCE",
     "UNCOMMON_SSH_KEY_COMMENT",
     "CRON_SCHEDULE_HIGH_FREQUENCY",
-    "NON_STANDARD_AUTHORIZED_KEYS_FILE",
-}
-
-INFO_FLAGS: set[str] = {
-    "SSH_AUTHORIZED_KEY_PRESENT",
-    "STANDARD_CRON_JOB",
-    "STANDARD_AUTOSTART",
-}
-
-SEVERITY_ORDER: dict[RiskLevel, int] = {
-    RiskLevel.CRITICAL: 0,
-    RiskLevel.HIGH: 1,
-    RiskLevel.MEDIUM: 2,
-    RiskLevel.INFO: 3,
+    "NON_ROOT_USER_PATH",
 }
 
 LEVEL_SCORE: dict[RiskLevel, int] = {
@@ -130,14 +121,14 @@ def evaluate_risk_level(finding: Finding) -> RiskLevel:
     cat = (finding.category or "").lower()
     path = (finding.path or "").lower()
 
-    is_system_path = (
-        path.startswith(
-            ("/etc/", "/lib/", "/usr/lib/", "/var/spool/cron/", "/var/cron/")
+    if path.startswith(("/var/spool/cron/", "/var/cron/")):
+        is_system_path = posixpath.basename(path) == "root"
+    else:
+        is_system_path = path.startswith(("/etc/", "/lib/", "/usr/lib/")) or (
+            "system" in cat and not cat.startswith("user_")
         )
-        or "system" in cat
-    )
-    is_system_service_or_cron = is_system_path and (
-        "systemd" in cat or "cron" in cat or "systemd" in path or "cron" in path
+    is_system_exec = is_system_path and any(
+        tok in cat or tok in path for tok in ("systemd", "cron", "pam", "sudoers")
     )
 
     # 1. Check CRITICAL conditions
@@ -147,69 +138,46 @@ def evaluate_risk_level(finding: Finding) -> RiskLevel:
     if any(f in flags for f in CRITICAL_FLAGS):
         return RiskLevel.CRITICAL
 
-    if cat in ("ld_preload", "ld_so_preload") or "ld.so.preload" in path:
+    if cat == "ld_preload_hijack" or "ld.so.preload" in path:
         return RiskLevel.CRITICAL
 
-    # Execution from /dev/shm or /tmp in system services or cron
-    if is_system_service_or_cron:
+    # Execution from /dev/shm or /tmp in system services, cron, PAM, or sudoers
+    if is_system_exec:
         temp_flags = {
             "SUSPICIOUS_PATH_TMP",
             "CRON_EXECUTES_FROM_TMP",
+            "EXEC_FROM_TMP_OR_DEV_SHM",
             "CROSS_BOUNDARY_TEMP_EXECUTION",
         }
         if flags.intersection(temp_flags):
             return RiskLevel.CRITICAL
 
-        target_bin = str(finding.details.get("target_binary_path", "")).lower()
-        exec_start = str(finding.details.get("exec_start", "")).lower()
-        if any(tp in target_bin for tp in ("/dev/shm", "/tmp", "/var/tmp")) or any(
-            tp in exec_start for tp in ("/dev/shm", "/tmp", "/var/tmp")
+        target_bin = str(finding.details.get("target_binary_path", ""))
+        exec_start = str(finding.details.get("exec_start", ""))
+        if extract_executed_temp_path(target_bin) or extract_executed_temp_path(
+            exec_start
         ):
             return RiskLevel.CRITICAL
 
-    # 2. Check HIGH conditions
-    if any(f in flags for f in HIGH_FLAGS) or (
+    # 2. Check HIGH / MEDIUM / INFO without downgrading an explicitly higher level
+    if flags & HIGH_FLAGS or (
         "sudoers" in cat and "nopasswd" in str(finding.raw_content or "").lower()
     ):
-        computed_high = RiskLevel.HIGH
+        computed = RiskLevel.HIGH
+    elif flags & MEDIUM_FLAGS:
+        computed = RiskLevel.MEDIUM
     else:
-        computed_high = None
+        computed = RiskLevel.INFO
 
-    if computed_high is not None:
-        if (
-            finding.risk_level == RiskLevel.CRITICAL
-            or LEVEL_SCORE.get(finding.risk_level, 0) > LEVEL_SCORE[RiskLevel.HIGH]
-        ):
-            return finding.risk_level
-        return RiskLevel.HIGH
-
-    # 3. Check MEDIUM conditions
-    if any(f in flags for f in MEDIUM_FLAGS) or cat in (
-        "user_systemd",
-        "user_systemd_unit",
-        "user_xdg_autostart",
-        "rc_local",
-    ):
-        computed_medium = RiskLevel.MEDIUM
-    else:
-        computed_medium = None
-
-    if computed_medium is not None:
-        if LEVEL_SCORE.get(finding.risk_level, 0) > LEVEL_SCORE[RiskLevel.MEDIUM]:
-            return finding.risk_level
-        return RiskLevel.MEDIUM
-
-    # 4. Check INFO conditions or retain existing higher level
-    if any(f in flags for f in INFO_FLAGS):
-        if LEVEL_SCORE.get(finding.risk_level, 0) > LEVEL_SCORE[RiskLevel.INFO]:
-            return finding.risk_level
-        return RiskLevel.INFO
-
-    # Retain existing risk level if explicitly set to higher than INFO
-    if finding.risk_level in (RiskLevel.CRITICAL, RiskLevel.HIGH, RiskLevel.MEDIUM):
+    if LEVEL_SCORE.get(finding.risk_level, 0) > LEVEL_SCORE[computed]:
         return finding.risk_level
+    return computed
 
-    return RiskLevel.INFO
+
+def with_evaluated_risk(finding: Finding) -> Finding:
+    """Assign finding.risk_level via evaluate_risk_level and return the finding."""
+    finding.risk_level = evaluate_risk_level(finding)
+    return finding
 
 
 def _details_signature(details: dict[str, Any]) -> str:
@@ -244,13 +212,14 @@ def score_and_rank_findings(findings: list[Finding]) -> list[Finding]:
     for finding in findings:
         finding.risk_level = evaluate_risk_level(finding)
 
-    # 2. Deduplicate findings with identical (path, category, details signature)
-    dedup_map: dict[tuple[str, str, str], Finding] = {}
+    # 2. Deduplicate findings with identical (path, category, details, raw_content)
+    dedup_map: dict[tuple[str, str, str, str], Finding] = {}
     for finding in findings:
         key = (
             finding.path or "",
             finding.category or "",
             _details_signature(finding.details),
+            finding.raw_content or "",
         )
         if key not in dedup_map:
             dedup_map[key] = finding
@@ -267,7 +236,7 @@ def score_and_rank_findings(findings: list[Finding]) -> list[Finding]:
     # 3. Sort findings by severity (CRITICAL -> HIGH -> MEDIUM -> INFO) and path
     unique_findings.sort(
         key=lambda f: (
-            SEVERITY_ORDER.get(f.risk_level, 4),
+            -LEVEL_SCORE.get(f.risk_level, 0),
             f.path or "",
         )
     )
@@ -279,57 +248,9 @@ def score_and_rank_findings(findings: list[Finding]) -> list[Finding]:
     return unique_findings
 
 
-class ScoringEngine:
-    """Forensic scoring and ranking engine for persistence findings."""
-
-    @staticmethod
-    def evaluate(findings: list[Finding]) -> list[Finding]:
-        """Score, deduplicate, rank, and assign sequential IDs to findings.
-
-        Args:
-            findings: Unranked list of findings.
-
-        Returns:
-            Ranked and deduplicated list of findings with IDs assigned.
-        """
-        return score_and_rank_findings(findings)
-
-    @staticmethod
-    def get_summary(findings: list[Finding]) -> dict[str, Any]:
-        """Generate summary metrics by risk level and category.
-
-        Args:
-            findings: Scored list of findings.
-
-        Returns:
-            Dictionary containing total count, risk counts, and category counts.
-        """
-        counts: dict[str, int] = {
-            RiskLevel.CRITICAL.value: 0,
-            RiskLevel.HIGH.value: 0,
-            RiskLevel.MEDIUM.value: 0,
-            RiskLevel.INFO.value: 0,
-        }
-        categories: dict[str, int] = {}
-        for f in findings:
-            level_str = (
-                f.risk_level.value
-                if isinstance(f.risk_level, RiskLevel)
-                else str(f.risk_level)
-            )
-            counts[level_str] = counts.get(level_str, 0) + 1
-            cat = f.category or "unknown"
-            categories[cat] = categories.get(cat, 0) + 1
-
-        return {
-            "total_findings": len(findings),
-            "risk_counts": counts,
-            "category_counts": categories,
-        }
-
-
 __all__ = [
-    "ScoringEngine",
+    "LEVEL_SCORE",
     "evaluate_risk_level",
     "score_and_rank_findings",
+    "with_evaluated_risk",
 ]

@@ -21,8 +21,6 @@ from unittest import mock
 import pytest
 
 from src.utils.linux_analyzer import (
-    LinuxAnalyzer,
-    LinuxPersistenceAnalyzer,
     analyze_linux_target,
     run_linux_persistence_analysis,
 )
@@ -343,34 +341,21 @@ def test_empty_targets_handling():
     assert findings == []
 
 
-def test_linux_persistence_analyzer_class(mock_linux_fs):
-    """Test LinuxPersistenceAnalyzer and LinuxAnalyzer class interfaces."""
-    target = AnalysisTarget(root_path=str(mock_linux_fs))
+def test_multi_partition_preserves_detected_os(tmp_path):
+    """A later partition without os-release must not overwrite a detected distro."""
+    root_part = tmp_path / "part1"
+    (root_part / "etc").mkdir(parents=True)
+    (root_part / "etc" / "os-release").write_text("ID=ubuntu\n", encoding="utf-8")
+    (root_part / "etc" / "hostname").write_text("web-01\n", encoding="utf-8")
 
-    # Test analyze_target
-    analyzer = LinuxPersistenceAnalyzer()
-    findings1 = analyzer.analyze_target(target)
-    assert len(findings1) > 0
+    home_part = tmp_path / "part2"
+    home_part.mkdir()
 
-    # Test analyze_targets
-    meta, findings2 = analyzer.analyze_targets([target], min_risk_level=RiskLevel.HIGH)
-    assert meta.hostname == "cloud-prod-web-01"
-    assert len(findings2) > 0
-
-    # Test default target analyze()
-    analyzer_with_target = LinuxPersistenceAnalyzer(target=target)
-    findings3 = analyzer_with_target.analyze()
-    assert len(findings3) == len(findings1)
-
-    # Test passing target to analyze()
-    findings4 = analyzer.analyze(target=target)
-    assert len(findings4) == len(findings1)
-
-    # Test analyze() without target raises ValueError
-    with pytest.raises(ValueError, match="No target provided"):
-        LinuxPersistenceAnalyzer().analyze()
-
-    # Test LinuxAnalyzer alias
-    assert LinuxAnalyzer is LinuxPersistenceAnalyzer
-    alias_analyzer = LinuxAnalyzer(target=target)
-    assert len(alias_analyzer.analyze()) == len(findings1)
+    meta, _ = run_linux_persistence_analysis(
+        [
+            AnalysisTarget(root_path=str(root_part)),
+            AnalysisTarget(root_path=str(home_part)),
+        ]
+    )
+    assert meta.os == "ubuntu"
+    assert meta.hostname == "web-01"

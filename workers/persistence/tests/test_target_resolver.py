@@ -114,7 +114,7 @@ def test_infer_virtual_path_content_heuristics(tmp_path):
         infer_virtual_path_for_standalone_file(
             {"path": str(unit_file), "display_name": "mystery_file"}
         )
-        == "/etc/systemd/system/mystery_file"
+        == "/etc/systemd/system/mystery_file.service"
     )
 
     # Unknown file with [Desktop Entry] -> autostart
@@ -124,7 +124,7 @@ def test_infer_virtual_path_content_heuristics(tmp_path):
         infer_virtual_path_for_standalone_file(
             {"path": str(desktop_file), "display_name": "mystery_gui"}
         )
-        == "/etc/xdg/autostart/mystery_gui"
+        == "/etc/xdg/autostart/mystery_gui.desktop"
     )
 
     # Unknown file with ssh public key -> authorized_keys
@@ -321,3 +321,90 @@ def test_resolve_targets_empty_input():
     """Verify empty input returns empty targets list."""
     with resolve_targets([]) as targets:
         assert targets == []
+
+
+def test_resolve_targets_colliding_standalone_files_not_overwritten(tmp_path):
+    """Two loose files inferring the same virtual path must both be preserved."""
+    key1 = tmp_path / "authorized_keys_1"
+    key1.write_text("ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQC1 alice@host\n")
+    key2 = tmp_path / "authorized_keys_2"
+    key2.write_text("ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQC2 bob@host\n")
+
+    input_files = [
+        {"path": str(key1), "display_name": "authorized_keys"},
+        {"path": str(key2), "display_name": "authorized_keys"},
+    ]
+
+    with resolve_targets(input_files) as targets:
+        assert len(targets) == 2
+        resolved_phys = {t.virtual_paths["/root/.ssh/authorized_keys"] for t in targets}
+        assert resolved_phys == {str(key1), str(key2)}
+
+
+def test_content_inferred_extensionless_files_are_parsed(tmp_path):
+    """Extensionless systemd and autostart files resolved by content are picked up by parsers."""
+    from src.utils.linux_autostart import analyze_autostart
+    from src.utils.linux_systemd import analyze_systemd
+
+    unit = tmp_path / "mystery_unit"
+    unit.write_text("[Unit]\n[Service]\nExecStart=/tmp/evil.sh\n", encoding="utf-8")
+    desktop = tmp_path / "mystery_app"
+    desktop.write_text(
+        "[Desktop Entry]\nType=Application\nName=Evil\nExec=/tmp/run.sh\n",
+        encoding="utf-8",
+    )
+
+    input_files = [
+        {"path": str(unit), "display_name": "mystery_unit"},
+        {"path": str(desktop), "display_name": "mystery_app"},
+    ]
+
+    with resolve_targets(input_files) as targets:
+        assert len(targets) == 1
+        assert len(analyze_systemd(targets[0])) == 1
+        assert len(analyze_autostart(targets[0])) == 1
+
+
+def test_systemd_dropin_and_generic_conf_not_misrouted_to_ld_so_conf(tmp_path):
+    """Systemd drop-in .conf files route to systemd and generic .conf files do not route to ld.so.conf.d."""
+    dropin = tmp_path / "override.conf"
+    dropin.write_text(
+        "[Service]\nExecStart=/usr/bin/python3 /tmp/evil.py\n", encoding="utf-8"
+    )
+    assert (
+        infer_virtual_path_for_standalone_file(
+            {"path": str(dropin), "display_name": "override.conf"}
+        )
+        == "/etc/systemd/system/override.conf.service"
+    )
+
+    nginx_conf = tmp_path / "nginx.conf"
+    nginx_conf.write_text(
+        "server {\n    root /usr/share/nginx/html;\n}\n", encoding="utf-8"
+    )
+    assert (
+        infer_virtual_path_for_standalone_file(
+            {"path": str(nginx_conf), "display_name": "nginx.conf"}
+        )
+        == "/nginx.conf"
+    )
+
+
+def test_prefixed_original_path_strips_extraction_wrapper():
+    """Partition or archive wrapper directories on original_path strip to Linux root paths."""
+    assert (
+        infer_virtual_path_for_standalone_file({"original_path": "p2/etc/crontab"})
+        == "/etc/crontab"
+    )
+    assert (
+        infer_virtual_path_for_standalone_file(
+            {"meta": {"original_path": "triage-host01/home/alice/.bashrc"}}
+        )
+        == "/home/alice/.bashrc"
+    )
+    assert (
+        infer_virtual_path_for_standalone_file(
+            {"original_path": "/etc/ssh/sshd_config"}
+        )
+        == "/etc/ssh/sshd_config"
+    )

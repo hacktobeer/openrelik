@@ -16,7 +16,6 @@
 from __future__ import annotations
 
 from src.utils.linux_pam_sudoers import (
-    LinuxPamSudoersParser,
     analyze_pam_sudoers,
 )
 from src.utils.models import AnalysisTarget, RiskLevel
@@ -387,8 +386,8 @@ def test_pam_benign_configuration(tmp_path):
     assert len(findings) == 0
 
 
-def test_parser_class_and_virtual_paths(tmp_path):
-    """Test LinuxPamSudoersParser class and virtual_paths mapping."""
+def test_virtual_paths_mapping(tmp_path):
+    """Test analyze_pam_sudoers with virtual_paths mapping."""
     sudo_file = tmp_path / "sudoers_mock"
     sudo_file.write_text(
         "bob ALL=(root) NOPASSWD: /home/user/script.sh\n", encoding="utf-8"
@@ -403,13 +402,59 @@ def test_parser_class_and_virtual_paths(tmp_path):
         }
     )
 
-    # Test class parser
-    findings_cls = LinuxPamSudoersParser.parse_target(target)
-    findings_direct = LinuxPamSudoersParser.parse(target)
+    findings = analyze_pam_sudoers(target)
+    assert len(findings) == 2
 
-    assert len(findings_cls) == 2
-    assert len(findings_direct) == 2
-
-    categories = {f.category for f in findings_cls}
+    categories = {f.category for f in findings}
     assert "sudoers_privilege_persistence" in categories
     assert "pam_module_persistence" in categories
+
+
+def test_sudoers_compact_nopasswd_and_comma_paths(tmp_path):
+    """Sudoers rules without spaces after NOPASSWD: or around commas must still detect /home and /tmp."""
+    sudo_file = tmp_path / "sudoers"
+    sudo_file.write_text(
+        "alice ALL=(ALL) NOPASSWD:/home/alice/evil.sh\n"
+        "bob ALL=(root) /usr/bin/id,/tmp/evil.sh\n",
+        encoding="utf-8",
+    )
+    target = AnalysisTarget(virtual_paths={"/etc/sudoers": str(sudo_file)})
+    findings = analyze_pam_sudoers(target)
+    assert len(findings) == 2
+
+    alice = next(f for f in findings if f.details["user"] == "alice")
+    assert "SYSTEM_SUDOERS_POINTS_TO_USER_HOME" in alice.details["flags"]
+    assert alice.details["target_binary_path"] == "/home/alice/evil.sh"
+    assert alice.risk_level == RiskLevel.CRITICAL
+
+    bob = next(f for f in findings if f.details["user"] == "bob")
+    assert "EXEC_FROM_TMP_OR_DEV_SHM" in bob.details["flags"]
+    assert bob.details["target_binary_path"] == "/tmp/evil.sh"
+    assert bob.risk_level == RiskLevel.CRITICAL
+
+
+def test_sudoers_stacked_tags_detect_tmp_path(tmp_path):
+    """Stacked sudoers tags like SETENV:NOEXEC:/tmp/script.sh must still extract the target path."""
+    sudo_file = tmp_path / "sudoers"
+    sudo_file.write_text(
+        "alice ALL=(root) SETENV:NOEXEC:/tmp/script.sh\n", encoding="utf-8"
+    )
+    target = AnalysisTarget(virtual_paths={"/etc/sudoers": str(sudo_file)})
+    findings = analyze_pam_sudoers(target)
+    assert len(findings) == 1
+    assert "EXEC_FROM_TMP_OR_DEV_SHM" in findings[0].details["flags"]
+    assert findings[0].details["target_binary_path"] == "/tmp/script.sh"
+    assert findings[0].risk_level == RiskLevel.CRITICAL
+
+
+def test_stock_debian_common_auth_pam_permit_not_flagged(tmp_path):
+    """Stock Debian/Ubuntu pam_permit.so guarded by requisite pam_deny.so must not trigger CRITICAL."""
+    common_auth = tmp_path / "common-auth"
+    common_auth.write_text(
+        "auth [success=1 default=ignore] pam_unix.so nullok\n"
+        "auth requisite pam_deny.so\n"
+        "auth required pam_permit.so\n",
+        encoding="utf-8",
+    )
+    target = AnalysisTarget(virtual_paths={"/etc/pam.d/common-auth": str(common_auth)})
+    assert analyze_pam_sudoers(target) == []

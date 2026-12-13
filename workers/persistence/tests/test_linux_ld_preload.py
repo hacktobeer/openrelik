@@ -15,10 +15,9 @@
 
 from __future__ import annotations
 
+from src.utils.linux_heuristics import has_hidden_path as is_hidden_path
 from src.utils.linux_ld_preload import (
-    LinuxLdPreloadParser,
     analyze_ld_preload,
-    is_hidden_path,
     is_untrusted_library_dir,
 )
 from src.utils.models import AnalysisTarget, RiskLevel
@@ -89,7 +88,7 @@ def test_ld_so_preload_standard_lib_evil(tmp_path):
     f = findings[0]
     assert f.category == "ld_preload_hijack"
     assert f.technique_id == "T1574.006"
-    assert f.risk_level == RiskLevel.HIGH
+    assert f.risk_level == RiskLevel.CRITICAL
     assert f.path == "/etc/ld.so.preload"
     assert f.details["library_path"] == "/lib/evil.so"
     assert "LD_SO_PRELOAD_ENTRY" in f.details["flags"]
@@ -279,17 +278,3 @@ def test_analysis_target_virtual_paths_mode(tmp_path):
     assert len(conf_findings) == 1
     assert conf_findings[0].details["directory"] == "/tmp/injected"
     assert "LD_CONF_UNTRUSTED_PATH" in conf_findings[0].details["flags"]
-
-
-def test_parser_class_interface(tmp_path):
-    """Test LinuxLdPreloadParser class parse method."""
-    etc = tmp_path / "etc"
-    etc.mkdir(parents=True)
-    preload = etc / "ld.so.preload"
-    preload.write_text("/lib/evil.so\n")
-
-    target = AnalysisTarget(root_path=str(tmp_path))
-    findings = LinuxLdPreloadParser.parse(target)
-
-    assert len(findings) == 1
-    assert findings[0].details["library_path"] == "/lib/evil.so"

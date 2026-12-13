@@ -15,7 +15,7 @@
 
 from __future__ import annotations
 
-from src.utils.models import AnalysisContext, AnalysisTarget
+from src.utils.models import AnalysisTarget
 
 
 def _parse_os_family(content: str) -> str:
@@ -82,20 +82,6 @@ def detect_os_and_hostname(target: AnalysisTarget) -> tuple[str, str]:
     return os_name, hostname
 
 
-def build_analysis_context(target: AnalysisTarget) -> AnalysisContext:
-    """Build an AnalysisContext from an AnalysisTarget by detecting OS and hostname.
-
-    Args:
-        target: The target filesystem abstraction.
-
-    Returns:
-        An AnalysisContext populated with target, detected os_name, and hostname.
-    """
-    os_name, hostname = detect_os_and_hostname(target)
-    return AnalysisContext(target=target, os_name=os_name, hostname=hostname)
-
-
 __all__ = [
-    "build_analysis_context",
     "detect_os_and_hostname",
 ]

@@ -27,8 +27,12 @@ def test_task_constants():
     """Test task name and metadata definitions."""
     assert tasks.TASK_NAME == "openrelik-worker-persistence.tasks.persistence"
     assert tasks.TASK_METADATA["display_name"] == "Persistence Analyzer"
-    assert "task_config" in tasks.TASK_METADATA
-    assert tasks.persistence is tasks.command
+    raw_cfg = next(
+        c
+        for c in tasks.TASK_METADATA["task_config"]
+        if c["name"] == "include_raw_content"
+    )
+    assert raw_cfg["value"] is True
 
 
 def test_app_configuration():
@@ -90,7 +94,9 @@ def test_persistence_task_standalone_files(
     mock_telemetry.add_attribute_to_current_span.assert_any_call(
         "input_files", input_files
     )
-    mock_telemetry.add_attribute_to_current_span("workflow_id", "wf-12345")
+    mock_telemetry.add_attribute_to_current_span.assert_any_call(
+        "workflow_id", "wf-12345"
+    )
 
     # Verify create_task_result arguments
     mock_create_result.assert_called_once()
@@ -331,3 +337,18 @@ def test_persistence_task_include_raw_content_false(
             workflow_id="wf-raw-str",
             task_config={"include_raw_content": "false"},
         )
+
+    # Test None config value defaults to True (keeps raw_content)
+    mock_create_result.reset_mock()
+    with mock.patch.object(tasks.command, "send_event"):
+        tasks.command.run(
+            pipe_result=None,
+            input_files=input_files,
+            output_path=str(output_dir),
+            workflow_id="wf-raw-none",
+            task_config={"include_raw_content": None},
+        )
+    _, none_kwargs = mock_create_result.call_args
+    with open(none_kwargs["output_files"][0]["path"], "r", encoding="utf-8") as f:
+        none_report = json.load(f)
+    assert all(item["raw_content"] is not None for item in none_report["findings"])

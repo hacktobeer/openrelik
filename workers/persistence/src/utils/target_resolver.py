@@ -38,14 +38,37 @@ def infer_virtual_path_for_standalone_file(input_file: dict[str, Any]) -> str:
     Returns:
         A canonical normalized virtual path (e.g. '/etc/systemd/system/foo.service').
     """
+    norm_orig: str | None = None
     orig_path = input_file.get("original_path")
     if not orig_path and isinstance(input_file.get("meta"), dict):
         orig_path = input_file["meta"].get("original_path")
     if orig_path:
-        return normalize_virtual_path(str(orig_path))
+        norm_orig = normalize_virtual_path(str(orig_path))
+        root_dirs = (
+            "/etc/",
+            "/home/",
+            "/root/",
+            "/var/",
+            "/lib/",
+            "/usr/",
+            "/opt/",
+            "/tmp/",
+            "/dev/",
+            "/run/",
+        )
+        if norm_orig.startswith(root_dirs):
+            return norm_orig
+        strip_anchors = ("/etc/", "/home/", "/root/", "/var/", "/lib/", "/usr/")
+        indices = [
+            norm_orig.find(anchor) for anchor in strip_anchors if anchor in norm_orig
+        ]
+        if indices:
+            return norm_orig[min(indices) :]
 
     name = input_file.get("display_name")
     phys_path = input_file.get("path")
+    if not name and orig_path:
+        name = os.path.basename(str(orig_path))
     if not name and phys_path:
         name = os.path.basename(phys_path)
     if not name:
@@ -101,21 +124,34 @@ def infer_virtual_path_for_standalone_file(input_file: dict[str, Any]) -> str:
         except OSError:
             pass
 
-    if (
-        base_name.endswith(".conf")
-        and snippet
-        and (".so" in snippet or "/lib" in snippet or "/usr" in snippet)
-    ):
-        return f"/etc/ld.so.conf.d/{base_name}"
-
     if snippet:
         if "[Unit]" in snippet or "[Service]" in snippet:
-            return f"/etc/systemd/system/{base_name}"
+            unit_name = (
+                base_name
+                if base_name.endswith((".service", ".timer"))
+                else f"{base_name}.service"
+            )
+            return f"/etc/systemd/system/{unit_name}"
         if "[Desktop Entry]" in snippet:
-            return f"/etc/xdg/autostart/{base_name}"
+            desktop_name = (
+                base_name if base_name.endswith(".desktop") else f"{base_name}.desktop"
+            )
+            return f"/etc/xdg/autostart/{desktop_name}"
         if any(key in snippet for key in ("ssh-rsa", "ssh-ed25519", "ecdsa-sha2-")):
             return "/root/.ssh/authorized_keys"
+        if base_name.endswith(".conf"):
+            active_lines = [
+                line.strip()
+                for line in snippet.splitlines()
+                if line.strip() and not line.strip().startswith("#")
+            ]
+            if active_lines and all(
+                line.startswith(("/", "include ")) for line in active_lines
+            ):
+                return f"/etc/ld.so.conf.d/{base_name}"
 
+    if norm_orig:
+        return norm_orig
     return normalize_virtual_path(f"/{base_name}")
 
 
@@ -190,18 +226,28 @@ def resolve_targets(
                     )
                 )
             else:
-                virtual_map: dict[str, str] = {}
+                virtual_maps: list[dict[str, str]] = []
                 for lf in loose_files:
                     phys = lf.get("path", "")
                     vpath = infer_virtual_path_for_standalone_file(lf)
-                    virtual_map[vpath] = phys
-                targets.append(
-                    AnalysisTarget(
-                        virtual_paths=virtual_map,
-                        source_file=loose_files[0] if len(loose_files) == 1 else None,
-                        is_mounted_image=False,
+                    placed = False
+                    for vm in virtual_maps:
+                        if vpath not in vm:
+                            vm[vpath] = phys
+                            placed = True
+                            break
+                    if not placed:
+                        virtual_maps.append({vpath: phys})
+                for vm in virtual_maps:
+                    targets.append(
+                        AnalysisTarget(
+                            virtual_paths=vm,
+                            source_file=loose_files[0]
+                            if len(loose_files) == 1
+                            else None,
+                            is_mounted_image=False,
+                        )
                     )
-                )
 
         yield targets
 
@@ -209,7 +255,7 @@ def resolve_targets(
         for bd in reversed(mounted_devices):
             try:
                 bd.umount()
-            except (RuntimeError, OSError) as e:
+            except Exception as e:  # noqa: BLE001
                 logger.warning("Error unmounting block device %s: %s", bd, e)
 
 

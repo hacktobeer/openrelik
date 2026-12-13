@@ -20,12 +20,23 @@ suspicious aliases, download cradles, and cross-boundary execution hooks.
 
 from __future__ import annotations
 
-import base64
-import binascii
 import re
 from typing import Any
 
-from src.utils.models import AnalysisTarget, Finding, RiskLevel, normalize_virtual_path
+from src.utils.linux_heuristics import (
+    BASE64_CMD_PATTERN,
+    decode_inline_base64,
+    extract_executed_temp_path,
+    extract_executed_user_home_path,
+    has_download_cradle,
+    has_obfuscated_command,
+    has_reverse_shell,
+)
+from src.utils.linux_heuristics import (
+    extract_user_from_path as _extract_path_user,
+)
+from src.utils.models import AnalysisTarget, Finding, normalize_virtual_path
+from src.utils.scoring_engine import with_evaluated_risk
 
 # Target profile paths and globs
 SYSTEM_PROFILE_PATHS: list[str] = [
@@ -75,55 +86,6 @@ PROMPT_COMMAND_RE = re.compile(
     r"""(?:\bexport\s+)?\bPROMPT_COMMAND\s*[\+]?=""",
 )
 
-REVERSE_SHELL_DEV_TCP_RE = re.compile(
-    r"""/dev/(?:tcp|udp)/\S+""",
-)
-
-REVERSE_SHELL_BASH_I_RE = re.compile(
-    r"""\b(?:bash|sh|zsh)\s+-i\b""",
-)
-
-REVERSE_SHELL_NC_RE = re.compile(
-    r"""\b(?:nc|netcat|nc\.traditional)\s+.*-(?:e|c)\s+\S+""",
-)
-
-REVERSE_SHELL_NCAT_RE = re.compile(
-    r"""\bncat\b.*(?:--exec|-e|-c|--sh-exec)\b""",
-)
-
-REVERSE_SHELL_SOCAT_RE = re.compile(
-    r"""\bsocat\b.*(?:exec|pty|system):""",
-    re.IGNORECASE,
-)
-
-REVERSE_SHELL_MKFIFO_RE = re.compile(
-    r"""\bmkfifo\b""",
-)
-
-REVERSE_SHELL_SOCKET_RE = re.compile(
-    r"""python\d*\s+-c\s+.*(?:import\s+socket|socket\.socket)"""
-    r"""|perl\s+.*Socket.*connect"""
-    r"""|ruby\s+.*TCPSocket"""
-    r"""|php\s+-r\s+.*fsockopen""",
-    re.IGNORECASE,
-)
-
-DOWNLOAD_PIPE_RE = re.compile(
-    r"""\b(?:curl|wget|fetch|lynx)\b.*\|\s*(?:(?:/bin/)?(?:ba|z|da)?sh|python\d*|perl)""",
-    re.IGNORECASE,
-)
-
-DOWNLOAD_EXEC_RE = re.compile(
-    r"""\b(?:curl|wget)\b.*(?:&&|;)\s*(?:chmod\s+\+x\s+)?(?:\./|/(?:tmp|var/tmp|dev/shm)/)"""
-    r"""|\b(?:curl\s+.*-[oO]\s+|wget\s+.*-[oO]\s+)(\S+)\s*(?:&&|;)\s*(?:chmod\s+\+x\s+\1\s*(?:&&|;)\s*)?(?:\1|\./\1)""",
-    re.IGNORECASE,
-)
-
-TMP_EXEC_RE = re.compile(
-    r"""(?:^|;|&&|\|\||\||\b(?:bash|sh|zsh|dash|python\d*|perl|ruby|exec|nohup|source|\.|(?:export\s+)?LD_PRELOAD\s*=)\s*)['"]?(/(?:tmp|var/tmp|dev/shm|run/shm)/[^\s'";]+)""",
-    re.IGNORECASE,
-)
-
 CD_TMP_RE = re.compile(
     r"""cd\s+/(?:tmp|var/tmp|dev/shm|run/shm)\s*(?:&&|;)\s*(?:\./|[^\s'";]+)""",
     re.IGNORECASE,
@@ -142,94 +104,10 @@ LD_PRELOAD_RE = re.compile(
     r"""(?:\bexport\s+)?\bLD_PRELOAD\s*=""",
 )
 
-SYSTEM_POINTS_TO_HOME_RE = re.compile(
-    r"""(?:^|;|&&|\|\||\||\b(?:source|\.|bash|sh|zsh|dash|python\d*|perl|ruby|exec|nohup)\s+)['"]?(/home/[a-zA-Z0-9_.-]+/[^\s'";]+)""",
+HIDDEN_EXEC_PATH_RE = re.compile(
+    r"""(?:^|;|&&|\|\||\||\(|(?:\b(?:bash|sh|zsh|dash|python\d*|perl|ruby|exec|nohup|source)|\.)\s)\s*['"]?([~./][^\s'";]*|/[^\s'";]+)""",
     re.IGNORECASE,
 )
-
-BASE64_DECODE_CMD_RE = re.compile(
-    r"""\bbase64\s+(?:-[a-zA-Z]*[dD][a-zA-Z]*|--decode)\b"""
-    r"""|\bopenssl\s+enc\s+.*-(?:d|base64).*-base64""",
-    re.IGNORECASE,
-)
-
-OBFUSCATED_HEX_OCTAL_RE = re.compile(
-    r"""eval\s+.*(?:\\[xX][0-9a-fA-F]{2}|\\[0-7]{3})"""
-    r"""|(?:\\[xX][0-9a-fA-F]{2}){4,}"""
-    r"""|\$(?:IFS|\{[0-9a-zA-Z_#]+:[0-9]+:[0-9]+\}).*(?:bash|sh|exec)""",
-    re.IGNORECASE,
-)
-
-
-def _try_b64decode(s: str) -> str | None:
-    """Attempt to decode a base64 string and return clean text if valid.
-
-    Args:
-        s: Candidate base64 string.
-
-    Returns:
-        Decoded text string if valid and printable, or None.
-    """
-    clean = s.strip().strip("'\"")
-    if not clean or len(clean) < 4:
-        return None
-    missing_padding = len(clean) % 4
-    if missing_padding:
-        clean += "=" * (4 - missing_padding)
-    try:
-        decoded_bytes = base64.b64decode(clean)
-        text = decoded_bytes.decode("utf-8", errors="replace")
-        if text and any(c.isprintable() for c in text):
-            return text
-    except (ValueError, binascii.Error, UnicodeDecodeError):
-        return None
-    return None
-
-
-def extract_and_decode_base64(line: str) -> str | None:
-    """Extract and decode base64 payload from an execution pipeline.
-
-    Args:
-        line: Command line or script line to search.
-
-    Returns:
-        Decoded text string if valid base64 payload is found, or None.
-    """
-    # 1. Direct pipe: echo '...' | base64 -d
-    m = re.search(
-        r"""(?:echo|printf)\s+(?:-[a-zA-Z]+\s+)?['"]?([A-Za-z0-9+/=]{4,})['"]?\s*\|\s*(?:base64|openssl)""",
-        line,
-        re.IGNORECASE,
-    )
-    if m:
-        decoded = _try_b64decode(m.group(1))
-        if decoded:
-            return decoded
-
-    # 2. Heredoc: base64 -d <<< '...'
-    m = re.search(
-        r"""base64\s+(?:-[a-zA-Z]*[dD][a-zA-Z]*|--decode)\s*<<<\s*['"]?([A-Za-z0-9+/=]{4,})['"]?""",
-        line,
-        re.IGNORECASE,
-    )
-    if m:
-        decoded = _try_b64decode(m.group(1))
-        if decoded:
-            return decoded
-
-    # 3. Quoted tokens in line
-    for match in re.finditer(r"""['"]([A-Za-z0-9+/=]{8,})['"]""", line):
-        decoded = _try_b64decode(match.group(1))
-        if decoded:
-            return decoded
-
-    # 4. Unquoted tokens in line
-    for match in re.finditer(r"""\b([A-Za-z0-9+/=]{8,})\b""", line):
-        decoded = _try_b64decode(match.group(1))
-        if decoded:
-            return decoded
-
-    return None
 
 
 def is_hidden_path_execution(line: str) -> bool:
@@ -241,11 +119,7 @@ def is_hidden_path_execution(line: str) -> bool:
     Returns:
         True if the line executes from a hidden file or directory, False otherwise.
     """
-    pattern = re.compile(
-        r"""(?:^|;|&&|\|\||\||\b(?:bash|sh|zsh|dash|python\d*|perl|ruby|exec|nohup|source|\.)\s+)['"]?([~./][^\s'";]*|/[^\s'";]+)""",
-        re.IGNORECASE,
-    )
-    for m in pattern.finditer(line):
+    for m in HIDDEN_EXEC_PATH_RE.finditer(line):
         token = m.group(1).strip()
         if token in (".", "..", "/"):
             continue
@@ -260,22 +134,8 @@ def is_hidden_path_execution(line: str) -> bool:
 
 
 def extract_user_from_path(virtual_path: str) -> str:
-    """Extract the associated username from the virtual path of a profile file.
-
-    Args:
-        virtual_path: Virtual path of the profile file.
-
-    Returns:
-        Username string owning the profile (e.g. 'root', or user name from /home/<user>/).
-    """
-    parts = virtual_path.strip("/").split("/")
-    if len(parts) >= 2 and parts[0] == "home":
-        return parts[1]
-    if parts and parts[0] == "root":
-        return "root"
-    if parts and parts[0] == "etc":
-        return "root"
-    return "root"
+    """Extract the associated username from the virtual path of a profile file."""
+    return _extract_path_user(virtual_path) or "root"
 
 
 def is_system_profile_path(virtual_path: str) -> bool:
@@ -344,11 +204,16 @@ def analyze_shell_profiles(target: AnalysisTarget) -> list[Finding]:
             decoded_payload: str | None = None
 
             # 1. Base64 execution pipelines
-            if BASE64_DECODE_CMD_RE.search(line):
-                decoded_payload = extract_and_decode_base64(line)
+            if BASE64_CMD_PATTERN.search(line):
+                decoded_payload = decode_inline_base64(line)
                 flags.append("OBFUSCATED_COMMAND")
                 flags.append("BASE64_PAYLOAD")
-            elif OBFUSCATED_HEX_OCTAL_RE.search(line):
+                if decoded_payload:
+                    if has_reverse_shell(decoded_payload):
+                        flags.append("REVERSE_SHELL_PATTERN")
+                    if has_download_cradle(decoded_payload):
+                        flags.append("DOWNLOAD_CRADLE")
+            elif has_obfuscated_command(line):
                 flags.append("OBFUSCATED_COMMAND")
 
             # 2. PROMPT_COMMAND tampering
@@ -356,23 +221,19 @@ def analyze_shell_profiles(target: AnalysisTarget) -> list[Finding]:
                 flags.append("PROMPT_COMMAND_HOOK")
 
             # 3. Reverse shell patterns
-            if (
-                REVERSE_SHELL_DEV_TCP_RE.search(line)
-                or REVERSE_SHELL_BASH_I_RE.search(line)
-                or REVERSE_SHELL_NC_RE.search(line)
-                or REVERSE_SHELL_NCAT_RE.search(line)
-                or REVERSE_SHELL_SOCAT_RE.search(line)
-                or REVERSE_SHELL_MKFIFO_RE.search(line)
-                or REVERSE_SHELL_SOCKET_RE.search(line)
-            ):
+            if has_reverse_shell(line):
                 flags.append("REVERSE_SHELL_PATTERN")
 
             # 4. Download cradles
-            if DOWNLOAD_PIPE_RE.search(line) or DOWNLOAD_EXEC_RE.search(line):
+            if has_download_cradle(line):
                 flags.append("DOWNLOAD_CRADLE")
 
             # 5. Execution from /tmp or /dev/shm
-            if TMP_EXEC_RE.search(line) or CD_TMP_RE.search(line):
+            if (
+                extract_executed_temp_path(line)
+                or CD_TMP_RE.search(line)
+                or (decoded_payload and extract_executed_temp_path(decoded_payload))
+            ):
                 flags.append("EXEC_FROM_TMP_OR_DEV_SHM")
 
             # 6. Hidden path execution
@@ -388,7 +249,12 @@ def analyze_shell_profiles(target: AnalysisTarget) -> list[Finding]:
                 flags.append("SUSPICIOUS_ALIAS_OR_FUNCTION")
 
             # 8. System profile pointing to user home directory
-            if is_system and SYSTEM_POINTS_TO_HOME_RE.search(line):
+            if is_system and (
+                extract_executed_user_home_path(line)
+                or (
+                    decoded_payload and extract_executed_user_home_path(decoded_payload)
+                )
+            ):
                 flags.append("SYSTEM_PROFILE_POINTS_TO_USER_HOME")
 
             if not flags:
@@ -402,69 +268,30 @@ def analyze_shell_profiles(target: AnalysisTarget) -> list[Finding]:
                     seen_f.add(f)
                     unique_flags.append(f)
 
-            # Determine risk level
-            if any(
-                f in unique_flags
-                for f in ("REVERSE_SHELL_PATTERN", "SYSTEM_PROFILE_POINTS_TO_USER_HOME")
-            ):
-                risk_level = RiskLevel.CRITICAL
-            elif any(
-                f in unique_flags
-                for f in (
-                    "BASE64_PAYLOAD",
-                    "OBFUSCATED_COMMAND",
-                    "PROMPT_COMMAND_HOOK",
-                    "DOWNLOAD_CRADLE",
-                    "EXEC_FROM_TMP_OR_DEV_SHM",
-                    "HIDDEN_PATH_EXECUTION",
-                    "SUSPICIOUS_ALIAS_OR_FUNCTION",
-                )
-            ):
-                risk_level = RiskLevel.HIGH
-            else:
-                risk_level = RiskLevel.MEDIUM
-
             details: dict[str, Any] = {
                 "user": user,
                 "line_number": line_num,
                 "flags": unique_flags,
             }
 
-            finding = Finding(
-                category="shell_rc_injection",
-                risk_level=risk_level,
-                technique_id="T1546.004",
-                path=vpath,
-                details=details,
-                raw_content=line,
-                decoded_payload=decoded_payload,
+            finding = with_evaluated_risk(
+                Finding(
+                    category="shell_rc_injection",
+                    technique_id="T1546.004",
+                    path=vpath,
+                    details=details,
+                    raw_content=line,
+                    decoded_payload=decoded_payload,
+                )
             )
             findings.append(finding)
 
     return findings
 
 
-class LinuxShellProfilesParser:
-    """Parser class for Linux shell profiles and startup hooks (T1546.004)."""
-
-    @staticmethod
-    def parse(target: AnalysisTarget) -> list[Finding]:
-        """Parse shell profile persistence vectors.
-
-        Args:
-            target: The AnalysisTarget to inspect.
-
-        Returns:
-            List of detected persistence findings.
-        """
-        return analyze_shell_profiles(target)
-
-
 __all__ = [
     "ALLOWED_SOURCED_DOTFILES",
-    "LinuxShellProfilesParser",
     "analyze_shell_profiles",
-    "extract_and_decode_base64",
     "extract_user_from_path",
     "is_hidden_path_execution",
     "is_system_profile_path",
